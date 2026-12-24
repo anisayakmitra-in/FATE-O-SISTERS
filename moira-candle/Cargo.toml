@@ -3,7 +3,7 @@ name = "moira-candle"
 version = "0.2.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
-description = "HuggingFace Candle trainer scaffold for MOIRA v2 (Hybrid MLA + RWKV-7 + Aux-Loss-Free MoE + Dual-Head Text & Decision)"
+description = "HuggingFace Candle trainer scaffold for MOIRA (Hybrid MLA + RWKV-7 + Aux-Loss-Free MoE + Dual-Head Text & Decision)"
 
 [features]
 default = []

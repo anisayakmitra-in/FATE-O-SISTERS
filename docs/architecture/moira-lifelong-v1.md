@@ -1,8 +1,8 @@
 # MOIRA Offline Lifelong-Cognition Architecture v1
 
-- Status: current normative research design
+- Status: baseline lifelong-cognition contract (superseded on architecture/training stack by [`MOIRA Unified Candle Design Spec`](../superpowers/specs/2026-12-24-moira-candle-design.md))
 - Model identity: `MOIRA`
-- Seed lineage: exact 33,032,562-parameter M1 root
+- Seed lineage: exact 33,032,562-parameter M1 root (plus Rust `7 × 3B → 21B` pure `BF16` chunked protocol in [`docs/guides/colab-max-params.md`](../guides/colab-max-params.md))
 - Runtime target: local-first and offline-capable
 - Claim level: experimental architecture and executable proof foundations
 

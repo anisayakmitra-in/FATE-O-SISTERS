@@ -1,6 +1,6 @@
 # Highest Parameter Scale Possible on Google Colab (Exact VRAM Math & 7 × 3B → 21B BF16 Protocol)
 
-Single-model target: **MOIRA v2** (one unified Hybrid Attention + MLA + RWKV-7 + Engram + Dual-Head Text/Decision model, trained with HuggingFace `candle`).
+Single-model target: **MOIRA** (one unified Hybrid Attention + MLA + RWKV-7 + Engram + Dual-Head Text/Decision model, trained with HuggingFace `candle`).
 
 ## 1. Simultaneous Single-Pass Static Memory Formulas (for $P$ Billion Parameters)
 
@@ -27,7 +27,7 @@ Single-model target: **MOIRA v2** (one unified Hybrid Attention + MLA + RWKV-7 +
 
 Implemented in [`src/chunked_21b.rs`](../../src/chunked_21b.rs) and [`moira-candle/src/main.rs`](../../moira-candle/src/main.rs):
 
-Instead of quantizing to 4-bit (which loses precision) or holding all 21B optimizer states in VRAM at once ($126\text{–}336\text{ GB}$), MOIRA v2 decomposes **21B into 7 chunks of 3B `BF16` parameters** (`6.0 GB` per frozen shard, `42.0 GB` total on Drive/HuggingFace):
+Instead of quantizing to 4-bit (which loses precision) or holding all 21B optimizer states in VRAM at once ($126\text{–}336\text{ GB}$), MOIRA decomposes **21B into 7 chunks of 3B `BF16` parameters** (`6.0 GB` per frozen shard, `42.0 GB` total on Drive/HuggingFace):
 
 1. **Active Chunk VRAM = 1 × 3B Only:**
    - **L4 / A100:** `18.0 GB` GPU VRAM (`BF16` weights + `BF16` grads + 8-bit AdamW).

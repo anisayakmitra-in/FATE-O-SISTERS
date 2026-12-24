@@ -1,7 +1,7 @@
 # MOIRA v0 Architecture Specification
 
 - Status: superseded
-- Replacement: [`MOIRA Offline Lifelong-Cognition Architecture v1`](moira-lifelong-v1.md)
+- Replacement: [`MOIRA Unified Candle Design Spec`](../superpowers/specs/2026-12-24-moira-candle-design.md) (baseline contracts in [`MOIRA Offline Lifelong-Cognition Architecture v1`](moira-lifelong-v1.md))
 
 MOIRA v0 recorded the first Phase 0 design. It used a fixed root assumption and
 a nonstandard precision policy that the executable research contracts have

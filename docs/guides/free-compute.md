@@ -55,14 +55,20 @@ appear in the signed-in portal.
 ## What each route can prove
 
 A free GPU run can test a model surface, optimizer step, checkpoint, resume,
-throughput, or evaluation. It cannot fund exact 3B pretraining from scratch.
-Three billion FP32 parameters alone occupy 12 GB. Full FP32 AdamW also needs
-gradients and two moment tensors before activations and temporary buffers.
+throughput, or evaluation. In **single-pass full FP32 AdamW**, 3B parameters
+alone take 12 GB just for weights (~48 GB with grads and optimizer moments), so
+a free GPU cannot train 3B simultaneously in FP32.
+
+However, with **pure 16-bit (`BF16`) chunked training** (see
+[`colab-max-params.md`](colab-max-params.md) and `src/chunked_21b.rs`):
+- **Free T4 (15 GB):** ~0.7B full FP32 AdamW / ~1.8B BF16+8-bit / **3B active chunk (12 GB GPU with CPU-offloaded moments)** / 14–20B QLoRA.
+- **L4 (22.5 GB):** ~1B full FP32 AdamW / ~3B BF16+8-bit / **3B active chunk (18 GB GPU with 8-bit AdamW)** / 27–30B QLoRA.
+- **7 × 3B → 21B BF16:** Train one 3B active shard per Colab session while the other 6 shards stay frozen in pure `BF16` (`6.0 GB` each on Drive/HF), then stitch losslessly (`w_out = 0x0000` BCD or shared-anchor BTX + TIES MoE).
 
 MOIRA keeps two separate records:
 
-- authoritative runs use FP32 parameters and FP32 AdamW state with a resumable
-  checkpoint;
+- authoritative runs use FP32 parameters and FP32 AdamW state (or explicitly
+  labeled pure `BF16` master-update chunked runs) with a resumable checkpoint;
 - capacity probes may use an 8-bit optimizer, BF16, QAT, or other approximations
   and must name the changed precision in their output.
 
