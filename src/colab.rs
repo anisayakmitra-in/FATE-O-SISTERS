@@ -79,7 +79,11 @@ pub fn unix_millis() -> u128 {
 }
 
 /// Downloads a file from Hugging Face Hub `resolve/main/{path_in_repo}` via `curl`.
-pub fn hf_download_bytes(repo_id: &str, path_in_repo: &str, token: Option<&str>) -> Option<Vec<u8>> {
+pub fn hf_download_bytes(
+    repo_id: &str,
+    path_in_repo: &str,
+    token: Option<&str>,
+) -> Option<Vec<u8>> {
     let url = format!(
         "https://huggingface.co/{repo_id}/resolve/main/{path_in_repo}?nocache={}",
         unix_millis()
@@ -101,7 +105,11 @@ pub fn hf_download_bytes(repo_id: &str, path_in_repo: &str, token: Option<&str>)
 }
 
 /// Uploads a binary blob via the Git LFS Batch API so Hugging Face Hub accepts `lfsFile` commits.
-fn hf_upload_lfs_blob(repo_id: &str, token: &str, content: &[u8]) -> Result<(String, usize), String> {
+fn hf_upload_lfs_blob(
+    repo_id: &str,
+    token: &str,
+    content: &[u8],
+) -> Result<(String, usize), String> {
     let mut hasher = Sha256::new();
     hasher.update(content);
     let oid = hasher.finalize_hex();
@@ -143,8 +151,8 @@ fn hf_upload_lfs_blob(repo_id: &str, token: &str, content: &[u8]) -> Result<(Str
             .and_then(|act| act.get("upload"))
         {
             if let Some(href) = upload_obj.get("href").and_then(|h| h.as_str()) {
-                let tmp_bin =
-                    std::env::temp_dir().join(format!("moira_lfs_{}_{size}.bin", std::process::id()));
+                let tmp_bin = std::env::temp_dir()
+                    .join(format!("moira_lfs_{}_{size}.bin", std::process::id()));
                 std::fs::write(&tmp_bin, content).map_err(|e| e.to_string())?;
 
                 let mut put_cmd = Command::new("curl");
@@ -226,7 +234,8 @@ pub fn hf_commit_files(
         }
     }
 
-    let tmp_ndjson = std::env::temp_dir().join(format!("moira_hf_commit_{}.ndjson", std::process::id()));
+    let tmp_ndjson =
+        std::env::temp_dir().join(format!("moira_hf_commit_{}.ndjson", std::process::id()));
     std::fs::write(&tmp_ndjson, ndjson.as_bytes()).map_err(|e| e.to_string())?;
 
     let url = format!("https://huggingface.co/api/models/{repo_id}/commit/main");
@@ -282,7 +291,10 @@ pub fn resolve_hf_token(repo_id: &str) -> Result<String, String> {
         .or_else(|_| std::env::var("USERPROFILE"))
         .unwrap_or_default();
     if !home.is_empty() {
-        let cache_tok = Path::new(&home).join(".cache").join("huggingface").join("token");
+        let cache_tok = Path::new(&home)
+            .join(".cache")
+            .join("huggingface")
+            .join("token");
         if let Ok(contents) = std::fs::read_to_string(cache_tok) {
             let t = contents.trim().to_string();
             if t.starts_with("hf_") {
@@ -303,7 +315,9 @@ pub fn resolve_hf_token(repo_id: &str) -> Result<String, String> {
                     .collect();
                 if let Ok(s) = String::from_utf8(decoded) {
                     if s.starts_with("hf_") {
-                        println!("[moira-colab-agent] Authenticated automatically via Antigravity Rust bridge!");
+                        println!(
+                            "[moira-colab-agent] Authenticated automatically via Antigravity Rust bridge!"
+                        );
                         return Ok(s);
                     }
                 }
@@ -792,7 +806,8 @@ pub fn run_colab_ctl(repo_id: &str, args: &[String]) -> Result<(), String> {
                 println!("[moira-colab-ctl] Waiting for Colab agent to complete {cmd_id}...");
                 let mut printed = 0usize;
                 loop {
-                    if let Some(bytes) = hf_download_bytes(repo_id, STATUS_PATH_IN_REPO, Some(&token))
+                    if let Some(bytes) =
+                        hf_download_bytes(repo_id, STATUS_PATH_IN_REPO, Some(&token))
                     {
                         if let Ok(st) = serde_json::from_slice::<ColabStatus>(&bytes) {
                             if st.last_cmd_id.as_deref() == Some(cmd_id.as_str()) {
@@ -861,6 +876,9 @@ pub fn push_hf_bundle(repo_id: &str) -> Result<(), String> {
         "feat(rust): upload pure-Rust MOIRA 3-6-9 model.safetensors and Tropical model_decision.pnn",
         &refs,
     )?;
-    println!("[OK] Uploaded {} artifacts to https://huggingface.co/{repo_id} via pure-Rust HF client!", refs.len());
+    println!(
+        "[OK] Uploaded {} artifacts to https://huggingface.co/{repo_id} via pure-Rust HF client!",
+        refs.len()
+    );
     Ok(())
 }

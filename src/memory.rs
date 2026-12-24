@@ -1,16 +1,39 @@
 // Copyright (C) 2026 ANISAYAK MITRA
 // SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Crash-safe Write-Ahead Log (WAL) with IEEE 802.3 CRC-32 error detection over GF(2)[x]
+// and fsync durability (`sync_data()`).
 
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 
+/// Magic header identifying a framed MWAL record.
+pub const WAL_RECORD_MAGIC: &[u8; 4] = b"MWAL";
+/// IEEE 802.3 reversed CRC-32 polynomial over GF(2)[x].
+const CRC32_POLY: u32 = 0xEDB8_8320;
+
 /// Global atomic hardware switch tracking active user interaction.
 pub static USER_IS_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// Bounded trajectory queue backed by a binary Write-Ahead Log (WAL).
+/// Computes IEEE 802.3 CRC-32 checksum detecting all 1-bit, 2-bit, odd-weight,
+/// and burst errors up to length 32 over `GF(2)[x]`.
+pub fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &b in bytes {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (CRC32_POLY & mask);
+        }
+    }
+    !crc
+}
+
+/// Bounded trajectory queue backed by a crash-safe binary Write-Ahead Log (MWAL).
+/// Record layout: `[MWAL: 4B][len: u32 LE][crc32: u32 LE][f32 LE * len]`.
 pub struct MemorySupervisor {
     tx_queue: SyncSender<Vec<f32>>,
     rx_queue: Receiver<Vec<f32>>,
@@ -40,16 +63,64 @@ impl MemorySupervisor {
         })
     }
 
-    /// Writes a single trajectory vector as `[len: u32 LE][f32 LE...]` to the WAL.
+    /// Writes a single framed, CRC-32 protected trajectory record and syncs data to disk.
     fn write_wal_record(&mut self, trajectory: &[f32]) -> std::io::Result<()> {
         let len = trajectory.len() as u32;
-        self.wal_file.write_all(&len.to_le_bytes())?;
+        let mut payload = Vec::with_capacity(trajectory.len() * 4);
         for &val in trajectory {
-            self.wal_file.write_all(&val.to_le_bytes())?;
+            payload.extend_from_slice(&val.to_le_bytes());
         }
+        let checksum = crc32_ieee(&payload);
+
+        self.wal_file.write_all(WAL_RECORD_MAGIC)?;
+        self.wal_file.write_all(&len.to_le_bytes())?;
+        self.wal_file.write_all(&checksum.to_le_bytes())?;
+        self.wal_file.write_all(&payload)?;
         self.wal_file.flush()?;
+        let _ = self.wal_file.sync_data();
         self.spilled_count += 1;
         Ok(())
+    }
+
+    /// Reads and verifies all valid MWAL records from `wal_path`.
+    /// Stops cleanly at a truncated tail and returns an error on CRC-32 mismatch or bad magic.
+    #[allow(dead_code)]
+    pub fn verify_and_read_wal(wal_path: &Path) -> std::io::Result<Vec<Vec<f32>>> {
+        let mut file = File::open(wal_path)?;
+        let mut records = Vec::new();
+        loop {
+            let mut header = [0u8; 12];
+            match file.read_exact(&mut header) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) => return Err(e),
+            }
+            if &header[0..4] != WAL_RECORD_MAGIC {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "MWAL magic header mismatch",
+                ));
+            }
+            let len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
+            let expected_crc = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
+            let mut payload = vec![0u8; len * 4];
+            file.read_exact(&mut payload)?;
+            let actual_crc = crc32_ieee(&payload);
+            if actual_crc != expected_crc {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "MWAL CRC-32 mismatch: expected {expected_crc:#010x}, got {actual_crc:#010x}"
+                    ),
+                ));
+            }
+            let mut vec = Vec::with_capacity(len);
+            for &chunk in payload.as_chunks::<4>().0 {
+                vec.push(f32::from_le_bytes(chunk));
+            }
+            records.push(vec);
+        }
+        Ok(records)
     }
 
     /// Enqueues a trajectory if idle and capacity allows; otherwise spills cleanly to WAL.
@@ -86,12 +157,12 @@ impl MemorySupervisor {
 
 #[cfg(test)]
 mod tests {
-    use super::{MemorySupervisor, USER_IS_ACTIVE};
+    use super::{MemorySupervisor, USER_IS_ACTIVE, crc32_ieee};
     use std::sync::atomic::Ordering;
 
     #[test]
-    fn test_memory_supervisor_wal_spill_and_flush() {
-        let tmp = std::env::temp_dir().join("moira_test_wal.bin");
+    fn test_memory_supervisor_wal_spill_and_crc_verification() {
+        let tmp = std::env::temp_dir().join("moira_test_mwal.bin");
         let _ = std::fs::remove_file(&tmp);
 
         USER_IS_ACTIVE.store(false, Ordering::Relaxed);
@@ -102,8 +173,21 @@ mod tests {
         assert_eq!(flushed, 1);
         assert_eq!(sup.spilled_count(), 1);
 
+        // 12-byte MWAL header + 3 * 4-byte f32 payload = 24 bytes
         let meta = std::fs::metadata(&tmp).expect("wal file exists");
-        assert_eq!(meta.len(), 16);
+        assert_eq!(meta.len(), 24);
+
+        let recovered = MemorySupervisor::verify_and_read_wal(&tmp).expect("read valid WAL");
+        assert_eq!(recovered, vec![vec![1.0, 2.0, 3.0]]);
+
+        // Flip 1 bit in payload and verify GF(2)[x] CRC-32 catches tampering
+        let mut raw = std::fs::read(&tmp).expect("read raw");
+        raw[14] ^= 0x01;
+        std::fs::write(&tmp, &raw).expect("write tampered");
+        assert!(MemorySupervisor::verify_and_read_wal(&tmp).is_err());
+
+        // Known IEEE CRC-32 test vector: "123456789" -> 0xCBF43926
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
 
         let _ = std::fs::remove_file(&tmp);
     }

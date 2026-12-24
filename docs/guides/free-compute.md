@@ -4,6 +4,8 @@ Checked on August 26, 2026. Free quotas change. Confirm the price shown by the
 provider before starting a job, set a spending limit when the provider supports
 one, and keep a local copy of every checkpoint.
 
+For exact **highest billion-parameter ceilings per Google Colab GPU** (T4, L4, A100-40GB, A100-80GB), see [`colab-max-params.md`](colab-max-params.md).
+
 ## Recommended order
 
 | Route | Verified free access | Best MOIRA use | Main limit |
