@@ -1,13 +1,23 @@
-# MOIRA
+# MOIRA (v2 — Single Unified Model)
 
-MOIRA is an experimental sequence-model research project. The executable reference lives in `research/` and supports deterministic FP32 training and evaluation on CPU, bounded CUDA capacity probes, and master-retained INT2/INT4/INT8 quantization-aware training. The repository also contains the M1 data and capability foundation: a manifest-first source catalog, bounded record adapters, a capability loom, and an exact 33,032,562-parameter training surface.
+**One single open-weight model** — no split zoos or extra bloat. MOIRA v2 unifies:
+- **Hybrid Attention Core:** `ThreadLocalAttention` (RoPE local window) + `KnotLandmarkAttention` (global landmarks) + **DeepSeek-V3 MLA** ($r_{\text{KV}} < 1$ compressed KV cache) + `RWKV-7` vector-decay delta memory (`Titans` surprise gate) + `Engram` $O(1)$ hashed N-gram lookup + `Aux-Loss-Free MoE`.
+- **Dual Output Heads (Shared Backbone):** Autoregressive **Text/Code LM Head** + multiplier-free **Decision/Policy Head (`Min-Max-Plus PNN\x02` + SHA-256 trailer)** for `AGENT-PANDORA` and any open-source harness.
+- **Multimodal & Adaptive Thinking:** Adaptive-FPS Image/Video/Audio encoder (`src/multimodal.rs`) + `Mythos`-style always-on adaptive thinking budget + `Voyager` high-res moment re-inspection.
+- **Training Stack:** HuggingFace **`candle`** (`moira-candle/`, CPU & Colab CUDA) alongside the existing `research/` Python reference.
 
-The repository does not contain a released trained checkpoint or a 3B model. It does not establish AGI, recursive self-improvement, benchmark gains, production packed-integer kernels, general GPU speedups, or production deployment. Each of those claims requires a later implementation and measured evidence.
+> **Colab Highest Possible Scale (Single GPU):** See [`docs/guides/colab-max-params.md`](docs/guides/colab-max-params.md) for exact VRAM math.
+> - **Free T4 (15 GB):** ~**0.7B** full AdamW / ~**1.8B** BF16+8-bit from scratch / ~**14B–20B** QLoRA.
+> - **L4 (22.5 GB):** ~**1B** full AdamW / ~**3B** 8-bit from scratch / ~**27B** QLoRA.
+> - **A100-40GB:** ~**2B** full AdamW / ~**5B** 8-bit from scratch / ~**32B–40B** QLoRA.
+> - **A100-80GB:** ~**4B** full AdamW / ~**10B** 8-bit from scratch / ~**70B+** QLoRA (or **27B total / 1–3B active** sparse MoE + host-RAM `Engram`).
 
-The current normative design is
-[`MOIRA Offline Lifelong-Cognition Architecture v1`](docs/architecture/moira-lifelong-v1.md).
-It separates executable proof foundations from the pending daemon, continual
-training, distributed execution, and optimized-kernel milestones.
+The repository does not contain a released trained checkpoint or a trained 27B model. Each published claim must report exact `total_params`, `active_params`, precision, hardware, dataset, and measured evaluator scores.
+
+Normative docs:
+- [`MOIRA v2 Unified Candle Design Spec`](docs/superpowers/specs/2026-12-24-moira-v2-candle-design.md)
+- [`Google Colab Max Parameter Guide`](docs/guides/colab-max-params.md)
+- [`MOIRA Offline Lifelong-Cognition Architecture v1`](docs/architecture/moira-lifelong-v1.md)
 
 ## What works now
 

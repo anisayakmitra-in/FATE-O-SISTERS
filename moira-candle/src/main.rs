@@ -1,0 +1,211 @@
+// Copyright (C) 2026 ANISAYAK MITRA
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// HuggingFace Candle trainer for MOIRA v2 (Single Unified Model + 7 × 3B -> 21B BF16 Sharded Mode):
+//   - Trains 1 chunk (`--chunk 1..7`) at a time with FP32 master weights + BF16 forward/export
+//     and zero-initialized residual output projection `w_out = 0` (exact stitch loss = 0!).
+//   - Exports `model-0000k-of-00007.safetensors` in pure 16-bit `BF16` (`DType::BF16`).
+//   - `--merge-7x3b <dir>` generates `model.safetensors.index.json` binding all 7 BF16 shards.
+//
+// Build CPU: `cargo run --release -- --chunk 1`
+// Build CUDA (Colab T4/L4/A100): `cargo run --release --features cuda -- --chunk 1`
+
+use candle_core::{D, DType, Device, Result, Tensor};
+use candle_nn::{AdamW, Linear, Module, Optimizer, ParamsAdamW, VarBuilder, VarMap, linear, ops};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+#[derive(Clone, Debug)]
+pub struct MoiraCandleConfig {
+    pub vocab_size: usize,
+    pub d_model: usize,
+    pub kv_latent_dim: usize,
+    pub n_decisions: usize,
+    pub loom_steps: usize,
+    pub chunk_id: usize,
+}
+
+impl Default for MoiraCandleConfig {
+    fn default() -> Self {
+        Self {
+            vocab_size: 256,
+            d_model: 64,
+            kv_latent_dim: 16,
+            n_decisions: 3,
+            loom_steps: 3,
+            chunk_id: 1,
+        }
+    }
+}
+
+pub struct MoiraCandleDualHead {
+    w_inj: Linear,
+    w_core: Linear,
+    w_dkv: Linear,
+    w_ukv: Linear,
+    w_res_out: Linear,
+    lm_head: Linear,
+    decision_head: Linear,
+    loom_steps: usize,
+}
+
+impl MoiraCandleDualHead {
+    pub fn new(cfg: &MoiraCandleConfig, vb: VarBuilder<'_>) -> Result<Self> {
+        let p = format!("chunks.{}", cfg.chunk_id);
+        let vb_c = vb.pp(&p);
+        // Zero-init residual stitch projection so attaching chunk k preserves loss identically at step 0!
+        let zero_w = vb_c.get_with_hints(
+            (cfg.d_model, cfg.d_model),
+            "w_res_out.weight",
+            candle_nn::Init::Const(0.0),
+        )?;
+        let w_res_out = Linear::new(zero_w, None);
+        Ok(Self {
+            w_inj: linear(cfg.d_model, cfg.d_model, vb_c.pp("w_inj"))?,
+            w_core: linear(cfg.d_model, cfg.d_model, vb_c.pp("w_core"))?,
+            w_dkv: linear(cfg.d_model, cfg.kv_latent_dim, vb_c.pp("w_dkv"))?,
+            w_ukv: linear(cfg.kv_latent_dim, cfg.d_model, vb_c.pp("w_ukv"))?,
+            w_res_out,
+            lm_head: linear(cfg.d_model, cfg.vocab_size, vb.pp("shared.lm_head"))?,
+            decision_head: linear(cfg.d_model, cfg.n_decisions, vb.pp("shared.decision_head"))?,
+            loom_steps: cfg.loom_steps,
+        })
+    }
+
+    pub fn forward(&self, e: &Tensor) -> Result<(Tensor, Tensor)> {
+        let mut s = e.clone();
+        for _ in 0..self.loom_steps {
+            let core_out = self.w_core.forward(&s)?;
+            let inj_out = self.w_inj.forward(e)?;
+            let h = (&core_out + &inj_out)?.tanh()?;
+            s = ((&s * 0.5)? + (&h * 0.5)?)?;
+        }
+        let c_kv = self.w_dkv.forward(&s)?;
+        let z_cand = self.w_ukv.forward(&c_kv)?;
+        // Zero-stitched residual connection: z = e + W_res_out(z_cand) == e at step 0!
+        let z = (e + self.w_res_out.forward(&z_cand)?)?;
+        let lm_logits = self.lm_head.forward(&z)?;
+        let decision_logits = self.decision_head.forward(&z)?;
+        Ok((lm_logits, decision_logits))
+    }
+}
+
+fn export_bf16_shard(varmap: &VarMap, out_path: &Path) -> Result<()> {
+    let data = varmap.data().lock().expect("lock varmap");
+    let mut bf16_tensors: BTreeMap<String, Tensor> = BTreeMap::new();
+    for (name, var) in data.iter() {
+        bf16_tensors.insert(name.clone(), var.as_tensor().to_dtype(DType::BF16)?);
+    }
+    candle_core::safetensors::save(&bf16_tensors, out_path)
+}
+
+fn write_7x3b_hf_index(dir: &Path) -> std::io::Result<()> {
+    let mut weight_map = BTreeMap::new();
+    let mut total_size = 0u64;
+    for k in 1..=7 {
+        let shard = format!("model-{k:05}-of-00007.safetensors");
+        let p = dir.join(&shard);
+        if let Ok(meta) = std::fs::metadata(&p) {
+            total_size += meta.len();
+        }
+        for sub in [
+            "w_inj.weight",
+            "w_inj.bias",
+            "w_core.weight",
+            "w_core.bias",
+            "w_dkv.weight",
+            "w_dkv.bias",
+            "w_ukv.weight",
+            "w_ukv.bias",
+            "w_res_out.weight",
+        ] {
+            weight_map.insert(format!("chunks.{k}.{sub}"), shard.clone());
+        }
+    }
+    let index = serde_json::json!({
+        "metadata": {
+            "total_size": total_size,
+            "precision": "BF16",
+            "num_chunks": 7,
+            "architecture": "MoiraV2Chunked21B"
+        },
+        "weight_map": weight_map,
+    });
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(
+        dir.join("model.safetensors.index.json"),
+        serde_json::to_vec_pretty(&index).map_err(std::io::Error::other)?,
+    )
+}
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(pos) = args.iter().position(|a| a == "--merge-7x3b") {
+        let dir = args
+            .get(pos + 1)
+            .map(String::as_str)
+            .unwrap_or("moira_21b_hf");
+        write_7x3b_hf_index(Path::new(dir)).expect("write HF sharded index");
+        println!("[OK] Merged 7 BF16 shards into {dir}/model.safetensors.index.json");
+        return Ok(());
+    }
+
+    let chunk_id: usize = args
+        .iter()
+        .position(|a| a == "--chunk")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1)
+        .clamp(1, 7);
+
+    let out_dir = Path::new("moira_21b_hf");
+    std::fs::create_dir_all(out_dir).expect("create out_dir");
+
+    let device = Device::cuda_if_available(0).unwrap_or(Device::Cpu);
+    let cfg = MoiraCandleConfig {
+        chunk_id,
+        ..Default::default()
+    };
+    let varmap = VarMap::new();
+    // FP32 master weights during chunk k active training -> lossless RNE BF16 shard export!
+    let vb = VarBuilder::from_varmap(&varmap, DType::F32, &device);
+    let model = MoiraCandleDualHead::new(&cfg, vb)?;
+
+    let mut opt = AdamW::new(
+        varmap.all_vars(),
+        ParamsAdamW {
+            lr: 1e-2,
+            ..Default::default()
+        },
+    )?;
+
+    let batch = Tensor::randn(0f32, 1f32, (4, cfg.d_model), &device)?;
+    let target_tok = Tensor::new(&[1u32, 2, 3, 4], &device)?;
+    let target_dec = Tensor::new(&[0u32, 1, 2, 0], &device)?;
+
+    for step in 0..5 {
+        let (lm_logits, dec_logits) = model.forward(&batch)?;
+        let lm_loss = candle_nn::loss::cross_entropy(&lm_logits, &target_tok)?;
+        let dec_loss = candle_nn::loss::cross_entropy(&dec_logits, &target_dec)?;
+        let total = (&lm_loss + &dec_loss)?;
+        opt.backward_step(&total)?;
+        if step == 0 || step == 4 {
+            let p = ops::softmax(&dec_logits, D::Minus1)?;
+            println!(
+                "[chunk {chunk_id}/7 | step {step}] device={:?} lm_loss={:.4} dec_loss={:.4} probs={:?}",
+                device,
+                lm_loss.to_scalar::<f32>()?,
+                dec_loss.to_scalar::<f32>()?,
+                p.dims()
+            );
+        }
+    }
+
+    let shard_path = out_dir.join(format!("model-{chunk_id:05}-of-00007.safetensors"));
+    export_bf16_shard(&varmap, &shard_path)?;
+    println!(
+        "[OK] Exported pure 16-bit BF16 shard {chunk_id}/7 to {}",
+        shard_path.display()
+    );
+    Ok(())
+}

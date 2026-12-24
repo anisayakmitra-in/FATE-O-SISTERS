@@ -225,7 +225,12 @@ impl ThreadLocalAttention {
                 }
             }
 
-            out_seq.push(linear_proj(&concat_heads, &self.w_o, self.d_model, self.d_model));
+            out_seq.push(linear_proj(
+                &concat_heads,
+                &self.w_o,
+                self.d_model,
+                self.d_model,
+            ));
         }
 
         out_seq
@@ -313,8 +318,16 @@ impl SpoolRecurrent {
                 .map(f32::tanh)
                 .collect();
 
-            let alpha_pre: f32 = tok.iter().zip(self.w_alpha.iter()).map(|(&x, &w)| x * w).sum();
-            let beta_pre: f32 = tok.iter().zip(self.w_beta.iter()).map(|(&x, &w)| x * w).sum();
+            let alpha_pre: f32 = tok
+                .iter()
+                .zip(self.w_alpha.iter())
+                .map(|(&x, &w)| x * w)
+                .sum();
+            let beta_pre: f32 = tok
+                .iter()
+                .zip(self.w_beta.iter())
+                .map(|(&x, &w)| x * w)
+                .sum();
             // Retention gate alpha in [0.5, 0.995], write rate beta in [0.05, 0.85]
             let alpha = 0.50 + 0.495 * sigmoid(alpha_pre);
             let beta = 0.05 + 0.80 * sigmoid(beta_pre);
@@ -619,7 +632,8 @@ impl PulseAffectEngine {
             let app = raw_app[i].tanh();
             self.last_appraisal[i] = app;
             let lambda_f = 0.45 + 0.015 * (i as f32);
-            self.fast_affect[i] = (lambda_f * self.fast_affect[i] + (1.0 - lambda_f) * app).clamp(-1.0, 1.0);
+            self.fast_affect[i] =
+                (lambda_f * self.fast_affect[i] + (1.0 - lambda_f) * app).clamp(-1.0, 1.0);
         }
         for j in 0..6 {
             let pair_drive = 0.5 * (self.fast_affect[2 * j] + self.fast_affect[2 * j + 1]);
@@ -827,7 +841,10 @@ impl MoiraTskBackbone {
 
         let mut header_map = serde_json::Map::new();
         let mut meta = serde_json::Map::new();
-        meta.insert("format".to_string(), serde_json::Value::String("pt".to_string()));
+        meta.insert(
+            "format".to_string(),
+            serde_json::Value::String("pt".to_string()),
+        );
         meta.insert(
             "architecture".to_string(),
             serde_json::Value::String("MoiraTskBackbone".to_string()),
@@ -838,10 +855,15 @@ impl MoiraTskBackbone {
         for (name, slice, shape) in &named_tensors {
             let blen = slice.len() * 4;
             let mut info = serde_json::Map::new();
-            info.insert("dtype".to_string(), serde_json::Value::String("F32".to_string()));
+            info.insert(
+                "dtype".to_string(),
+                serde_json::Value::String("F32".to_string()),
+            );
             info.insert(
                 "shape".to_string(),
-                serde_json::Value::Array(shape.iter().map(|&s| serde_json::Value::from(s)).collect()),
+                serde_json::Value::Array(
+                    shape.iter().map(|&s| serde_json::Value::from(s)).collect(),
+                ),
             );
             info.insert(
                 "data_offsets".to_string(),
@@ -873,9 +895,111 @@ impl MoiraTskBackbone {
     }
 }
 
+/// RWKV-7 ("Goose") inspired generalized vector-decay delta rule cell with
+/// Titans-style surprise-weighted write rate `beta_t` (strictly `f32` for stability).
+///
+/// State evolution:
+/// `S_t = diag(w_t) * S_{t-1} * (I - beta_t * k_t k_t^T) + beta_t * v_t k_t^T`
+///
+/// Spectral contraction bound:
+/// For `w_t in (0, 1)^d`, unit-norm `||k_t||_2 = 1`, and `beta_t in (0, 1)`,
+/// the eigenvalues of `I - beta_t k_t k_t^T` lie in `{1, 1 - beta_t} subset (0, 1]`,
+/// guaranteeing `rho(diag(w_t)(I - beta_t k_t k_t^T)) <= max_i w_{t,i} < 1`.
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub struct Rwkv7DeltaCell {
+    pub dim: usize,
+    pub state: Vec<f32>, // [dim, dim] row-major
+}
+
+#[allow(dead_code)]
+impl Rwkv7DeltaCell {
+    pub fn new(dim: usize) -> Self {
+        Self {
+            dim,
+            state: vec![0.0f32; dim * dim],
+        }
+    }
+
+    pub fn spectral_norm_upper_bound(decay: &[f32]) -> f32 {
+        decay.iter().copied().fold(0.0f32, f32::max)
+    }
+
+    pub fn step(
+        &mut self,
+        key: &[f32],
+        value: &[f32],
+        decay: &[f32],
+        base_lr: f32,
+        surprise_residual: f32,
+    ) -> Vec<f32> {
+        let d = self.dim;
+        let k_norm = key.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-6);
+        let k: Vec<f32> = key.iter().map(|v| v / k_norm).collect();
+        // Titans surprise gate: higher prediction error increases write rate beta_t in (0, 1).
+        let surprise = (1.0 / (1.0 + (-surprise_residual.abs()).exp())).clamp(0.05, 0.99);
+        let beta = (base_lr * surprise).clamp(0.0, 0.99);
+
+        let mut read_before = vec![0.0f32; d];
+        for r in 0..d {
+            let row = r * d;
+            let mut dot = 0.0f32;
+            for c in 0..d {
+                dot += self.state[row + c] * k[c];
+            }
+            read_before[r] = dot;
+            let w_r = decay[r].clamp(0.0, 0.9999);
+            for c in 0..d {
+                let s_old = self.state[row + c];
+                // Decoupled removal (delta) + replacement (value) with vector decay
+                self.state[row + c] = w_r * (s_old - beta * dot * k[c]) + beta * value[r] * k[c];
+            }
+        }
+        read_before
+    }
+}
+
+/// DeepSeek Engram–inspired O(1) hashed suffix N-gram conditional memory lookup table.
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub struct EngramNgramTable {
+    pub num_buckets: usize,
+    pub embed_dim: usize,
+    pub table: Vec<f32>,
+}
+
+#[allow(dead_code)]
+impl EngramNgramTable {
+    pub fn new(num_buckets: usize, embed_dim: usize, seed: u64) -> Self {
+        let mut rng = SplitMix64::new(seed);
+        let n = num_buckets.max(1) * embed_dim.max(1);
+        let scale = (1.0f32 / (embed_dim.max(1) as f32)).sqrt();
+        let table = (0..n).map(|_| rng.next_signed(scale)).collect();
+        Self {
+            num_buckets: num_buckets.max(1),
+            embed_dim: embed_dim.max(1),
+            table,
+        }
+    }
+
+    pub fn hash_ngram(&self, prev: u32, curr: u32) -> usize {
+        // SplitMix-style deterministic FNV/mixing hash for O(1) addressing.
+        let mut z = ((prev as u64) << 32) ^ (curr as u64) ^ 0x9E37_79B9_7F4A_7C15;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        ((z ^ (z >> 31)) as usize) % self.num_buckets
+    }
+
+    pub fn lookup(&self, prev: u32, curr: u32) -> &[f32] {
+        let bucket = self.hash_ngram(prev, curr);
+        let start = bucket * self.embed_dim;
+        &self.table[start..start + self.embed_dim]
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{MoiraTskBackbone, Orientation};
+    use super::{EngramNgramTable, MoiraTskBackbone, Orientation, Rwkv7DeltaCell};
 
     #[test]
     fn test_tsk_backbone_orientations_and_pulse_homeostasis() {
@@ -887,7 +1011,11 @@ mod tests {
         assert_eq!(seq_c.len(), tokens.len());
         assert_eq!(seq_c[0].len(), 32);
         assert_eq!(states_c.len(), 2);
-        assert!(pulse_c.iter().all(|v| v.is_finite() && (-1.0..=1.0).contains(v)));
+        assert!(
+            pulse_c
+                .iter()
+                .all(|v| v.is_finite() && (-1.0..=1.0).contains(v))
+        );
 
         // Verify Atropos causal prefix invariance: changing the last token must not alter position 0
         let tokens_b = [3u32, 7, 11, 19, 23, 29, 31, 99];
@@ -900,5 +1028,29 @@ mod tests {
         // Verify Lachesis prefix-bidirectional + suffix-causal mode
         let (seq_l, _, _) = backbone.forward(&tokens, Orientation::Lachesis { prefix_len: 4 });
         assert_eq!(seq_l.len(), tokens.len());
+    }
+
+    #[test]
+    fn test_rwkv7_delta_contraction_and_titans_surprise() {
+        let decay = [0.85f32, 0.90, 0.92, 0.80];
+        assert!(Rwkv7DeltaCell::spectral_norm_upper_bound(&decay) < 1.0);
+
+        let mut cell = Rwkv7DeltaCell::new(4);
+        let k = [1.0f32, 0.0, 0.0, 0.0];
+        let v = [2.0f32, -1.0, 0.5, 1.5];
+        for _ in 0..64 {
+            let _ = cell.step(&k, &v, &decay, 0.8, 2.0);
+        }
+        assert!(cell.state.iter().all(|s| s.is_finite() && s.abs() < 50.0));
+        let recalled = cell.step(&k, &v, &decay, 0.0, 0.0);
+        assert!(recalled[0] > 0.5, "associative write should be retrievable");
+    }
+
+    #[test]
+    fn test_engram_ngram_deterministic_lookup() {
+        let table = EngramNgramTable::new(128, 8, 369);
+        assert_eq!(table.lookup(10, 20), table.lookup(10, 20));
+        assert_eq!(table.lookup(10, 20).len(), 8);
+        assert_ne!(table.hash_ngram(10, 20), table.hash_ngram(20, 10));
     }
 }
