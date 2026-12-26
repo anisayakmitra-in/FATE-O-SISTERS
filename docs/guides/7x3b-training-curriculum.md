@@ -54,16 +54,19 @@ Machine-readable manifest: [`research/configs/chunks-7x3b.toml`](../../research/
 ## 4. Colab Pro Automated Setup & Runner Scripts
 
 ```bash
-# 1. One-time environment setup on a Colab Pro L4/A100 runtime:
+# 1. One-time environment setup on a Colab Pro L4/A100 runtime (or open notebooks/train_moira_7x3b_colab_pro.ipynb):
 bash scripts/setup_colab_pro_moira.sh
 
-# 2. Run a single 3B BF16 chunk (automatically backs up shard + SHA-256 to Drive/HF if configured):
-bash scripts/run_chunk_colab_pro.sh --chunk 1 --preset pro-l4
+# 2. Prepare normalized JSONL slice for chunk 1 (use --demo for offline smoke testing):
+python3 scripts/prepare_chunk_data.py --chunk 1 --max-rows 5000 --out data/chunk_1.jsonl
 
-# 3. Optional low-LR cyclic BCD consolidation pass:
+# 3. Run a single 3B BF16 chunk (automatically backs up shard + SHA-256 to Drive/HF if configured):
+bash scripts/run_chunk_colab_pro.sh --chunk 1 --preset pro-l4 --data data/chunk_1.jsonl
+
+# 4. Optional low-LR cyclic BCD consolidation pass:
 bash scripts/run_chunk_colab_pro.sh --chunk 1 --preset pro-l4 --bcd-sweep
 
-# 4. Merge all 7 completed BF16 shards into model.safetensors.index.json:
+# 5. Merge all 7 completed BF16 shards into model.safetensors.index.json:
 bash scripts/run_chunk_colab_pro.sh --merge
 ```
 

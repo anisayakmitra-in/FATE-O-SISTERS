@@ -94,7 +94,8 @@ impl MoiraCandleDualHead {
 
 fn export_bf16_shard(varmap: &VarMap, out_path: &Path) -> Result<()> {
     let data = varmap.data().lock().expect("lock varmap");
-    let mut bf16_tensors: BTreeMap<String, Tensor> = BTreeMap::new();
+    let mut bf16_tensors: std::collections::HashMap<String, Tensor> =
+        std::collections::HashMap::new();
     for (name, var) in data.iter() {
         bf16_tensors.insert(name.clone(), var.as_tensor().to_dtype(DType::BF16)?);
     }
@@ -140,6 +141,119 @@ fn write_7x3b_hf_index(dir: &Path) -> std::io::Result<()> {
     )
 }
 
+#[derive(Clone, Debug, serde::Deserialize)]
+struct JsonlRecord {
+    text: Option<String>,
+    prompt: Option<String>,
+    completion: Option<String>,
+    input: Option<String>,
+    output: Option<String>,
+    decision_label: Option<u32>,
+}
+
+#[derive(Clone, Debug)]
+struct EncodedSample {
+    features: Vec<f32>,
+    target_tok: u32,
+    target_dec: u32,
+}
+
+fn extract_record_text(rec: &JsonlRecord) -> String {
+    if let Some(t) = rec.text.as_deref().filter(|s| !s.trim().is_empty()) {
+        return t.to_string();
+    }
+    let left = rec
+        .prompt
+        .as_deref()
+        .or(rec.input.as_deref())
+        .unwrap_or("")
+        .trim();
+    let right = rec
+        .completion
+        .as_deref()
+        .or(rec.output.as_deref())
+        .unwrap_or("")
+        .trim();
+    format!("{left}\n{right}").trim().to_string()
+}
+
+fn encode_bytes_phase_modulated(bytes: &[u8], d_model: usize) -> Vec<f32> {
+    let mut vec = vec![0.0f32; d_model];
+    if bytes.is_empty() || d_model == 0 {
+        return vec;
+    }
+    let len = bytes.len() as f32;
+    for (p, &b) in bytes.iter().enumerate() {
+        let base = ((b as f32) / 127.5) - 1.0;
+        for (d, slot) in vec.iter_mut().enumerate() {
+            let phase = ((p + 1) as f32 * ((d + 1) as f32 * 0.0173)).sin();
+            *slot += base * (1.0 + 0.5 * phase);
+        }
+    }
+    for slot in &mut vec {
+        *slot /= len;
+    }
+    vec
+}
+
+fn load_jsonl_samples(
+    path: &Path,
+    d_model: usize,
+    n_decisions: usize,
+) -> std::io::Result<Vec<EncodedSample>> {
+    let raw = std::fs::read_to_string(path)?;
+    let mut samples = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let rec: JsonlRecord = serde_json::from_str(trimmed)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let text = extract_record_text(&rec);
+        let bytes = text.as_bytes();
+        if bytes.len() < 2 {
+            continue;
+        }
+        let split = bytes.len().saturating_sub(1);
+        let features = encode_bytes_phase_modulated(&bytes[..split], d_model);
+        let target_tok = bytes[split] as u32;
+        let target_dec = rec
+            .decision_label
+            .unwrap_or(0)
+            .min(n_decisions.saturating_sub(1) as u32);
+        samples.push(EncodedSample {
+            features,
+            target_tok,
+            target_dec,
+        });
+    }
+    Ok(samples)
+}
+
+fn build_batch_tensors(
+    samples: &[EncodedSample],
+    step: usize,
+    batch_size: usize,
+    d_model: usize,
+    device: &Device,
+) -> Result<(Tensor, Tensor, Tensor)> {
+    let n = samples.len();
+    let mut feat_buf = Vec::with_capacity(batch_size * d_model);
+    let mut tok_buf = Vec::with_capacity(batch_size);
+    let mut dec_buf = Vec::with_capacity(batch_size);
+    for i in 0..batch_size {
+        let s = &samples[(step * batch_size + i) % n];
+        feat_buf.extend_from_slice(&s.features);
+        tok_buf.push(s.target_tok);
+        dec_buf.push(s.target_dec);
+    }
+    let batch = Tensor::from_vec(feat_buf, (batch_size, d_model), device)?;
+    let target_tok = Tensor::from_vec(tok_buf, batch_size, device)?;
+    let target_dec = Tensor::from_vec(dec_buf, batch_size, device)?;
+    Ok((batch, target_tok, target_dec))
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(pos) = args.iter().position(|a| a == "--merge-7x3b") {
@@ -177,10 +291,16 @@ fn main() -> Result<()> {
         .and_then(|i| args.get(i + 1))
         .map(String::as_str);
     let bcd_sweep = args.iter().any(|a| a == "--bcd-sweep");
+    let steps: usize = args
+        .iter()
+        .position(|a| a == "--steps")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(5);
     let lr = if bcd_sweep { 1e-3 } else { 1e-2 };
 
     println!(
-        "[config] chunk={chunk_id}/7 preset={preset} bcd_sweep={bcd_sweep} lr={lr} data={} resume_shard={}",
+        "[config] chunk={chunk_id}/7 preset={preset} bcd_sweep={bcd_sweep} lr={lr} steps={steps} data={} resume_shard={}",
         data_path.unwrap_or("<synthetic-smoke>"),
         resume_shard.unwrap_or("<fresh>"),
     );
@@ -193,10 +313,37 @@ fn main() -> Result<()> {
         chunk_id,
         ..Default::default()
     };
-    let varmap = VarMap::new();
+    let mut varmap = VarMap::new();
     // FP32 master weights during chunk k active training -> lossless RNE BF16 shard export!
     let vb = VarBuilder::from_varmap(&varmap, DType::F32, &device);
     let model = MoiraCandleDualHead::new(&cfg, vb)?;
+
+    if let Some(shard) = resume_shard {
+        let p = Path::new(shard);
+        if p.exists() {
+            varmap.load(p)?;
+            println!("[OK] Resumed weights from {}", p.display());
+        } else {
+            println!(
+                "[WARN] --resume-shard {} not found; starting fresh.",
+                p.display()
+            );
+        }
+    }
+
+    let real_samples = match data_path {
+        Some(p) => {
+            let loaded = load_jsonl_samples(Path::new(p), cfg.d_model, cfg.n_decisions)
+                .map_err(|e| candle_core::Error::Msg(format!("load JSONL {p}: {e}")))?;
+            println!("[OK] Loaded {} real samples from {p}", loaded.len());
+            if loaded.is_empty() {
+                None
+            } else {
+                Some(loaded)
+            }
+        }
+        None => None,
+    };
 
     let mut opt = AdamW::new(
         varmap.all_vars(),
@@ -206,17 +353,22 @@ fn main() -> Result<()> {
         },
     )?;
 
-    let batch = Tensor::randn(0f32, 1f32, (4, cfg.d_model), &device)?;
-    let target_tok = Tensor::new(&[1u32, 2, 3, 4], &device)?;
-    let target_dec = Tensor::new(&[0u32, 1, 2, 0], &device)?;
-
-    for step in 0..5 {
+    let batch_size = 4usize;
+    for step in 0..steps {
+        let (batch, target_tok, target_dec) = match &real_samples {
+            Some(samples) => build_batch_tensors(samples, step, batch_size, cfg.d_model, &device)?,
+            None => (
+                Tensor::randn(0f32, 1f32, (batch_size, cfg.d_model), &device)?,
+                Tensor::new(&[1u32, 2, 3, 4], &device)?,
+                Tensor::new(&[0u32, 1, 2, 0], &device)?,
+            ),
+        };
         let (lm_logits, dec_logits) = model.forward(&batch)?;
         let lm_loss = candle_nn::loss::cross_entropy(&lm_logits, &target_tok)?;
         let dec_loss = candle_nn::loss::cross_entropy(&dec_logits, &target_dec)?;
         let total = (&lm_loss + &dec_loss)?;
         opt.backward_step(&total)?;
-        if step == 0 || step == 4 {
+        if step == 0 || step + 1 == steps {
             let p = ops::softmax(&dec_logits, D::Minus1)?;
             println!(
                 "[chunk {chunk_id}/7 | step {step}] device={:?} lm_loss={:.4} dec_loss={:.4} probs={:?}",
@@ -235,4 +387,41 @@ fn main() -> Result<()> {
         shard_path.display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_phase_modulated_encoding_distinguishes_order() {
+        let a = encode_bytes_phase_modulated(b"abc", 16);
+        let b = encode_bytes_phase_modulated(b"cba", 16);
+        assert_eq!(a.len(), 16);
+        let diff: f32 = a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).sum();
+        assert!(diff > 1e-4, "encoding should preserve byte order");
+    }
+
+    #[test]
+    fn test_extract_record_text_fallbacks() {
+        let r1 = JsonlRecord {
+            text: Some("hello".into()),
+            prompt: Some("ignored".into()),
+            completion: None,
+            input: None,
+            output: None,
+            decision_label: Some(9),
+        };
+        assert_eq!(extract_record_text(&r1), "hello");
+
+        let r2 = JsonlRecord {
+            text: None,
+            prompt: Some("2+2?".into()),
+            completion: Some("4".into()),
+            input: None,
+            output: None,
+            decision_label: Some(1),
+        };
+        assert_eq!(extract_record_text(&r2), "2+2?\n4");
+    }
 }
