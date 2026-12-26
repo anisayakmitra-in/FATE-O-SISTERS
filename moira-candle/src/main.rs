@@ -94,7 +94,8 @@ impl MoiraCandleDualHead {
 
 fn export_bf16_shard(varmap: &VarMap, out_path: &Path) -> Result<()> {
     let data = varmap.data().lock().expect("lock varmap");
-    let mut bf16_tensors: BTreeMap<String, Tensor> = BTreeMap::new();
+    let mut bf16_tensors: std::collections::HashMap<String, Tensor> =
+        std::collections::HashMap::new();
     for (name, var) in data.iter() {
         bf16_tensors.insert(name.clone(), var.as_tensor().to_dtype(DType::BF16)?);
     }
