@@ -48,21 +48,23 @@ pub struct Sha256 {
 
 impl Sha256 {
     const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
     ];
 
     pub fn new() -> Self {
         Self {
             state: [
-                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-                0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
             ],
             buffer: Vec::with_capacity(64),
             bit_len: 0,
@@ -382,7 +384,13 @@ impl TropicalPolicyStudent {
 
     #[allow(dead_code)]
     /// Accumulates gradient for a single sample `(x16, target_y)` at temperature `tau`.
-    pub fn forward_backward(&mut self, x16: &[f32], target_y: f32, tau: f32, batch_scale: f32) -> f32 {
+    pub fn forward_backward(
+        &mut self,
+        x16: &[f32],
+        target_y: f32,
+        tau: f32,
+        batch_scale: f32,
+    ) -> f32 {
         let (h1, p1) = self.l1.forward_smooth(x16, tau);
         let (h2, p2) = self.l2.forward_smooth(&h1, tau);
         let (out, p3) = self.l3.forward_smooth(&h2, tau);
@@ -555,9 +563,188 @@ impl TropicalPolicyStudent {
     }
 }
 
+#[allow(dead_code)]
+pub const PNN_V2_MAGIC: &[u8; 4] = b"PNN\x02";
+
+/// Difference-of-Convex (Min-Max-Plus / Tropical Rational) layer:
+/// `y_j = (b_j^+ + max_i(x_i + W^+[j,i])) - (b_j^- + min_i(x_i + W^-[j,i]))`
+/// Unlike pure Max-Plus (convex only), DC decomposition represents arbitrary
+/// non-convex piecewise-linear decision boundaries (Zhang-Naitzat-Lim theorem).
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub struct MinMaxPlusDense {
+    pub in_features: usize,
+    pub out_features: usize,
+    pub w_max: Vec<f32>,
+    pub b_max: Vec<f32>,
+    pub w_min: Vec<f32>,
+    pub b_min: Vec<f32>,
+}
+
+#[allow(dead_code)]
+impl MinMaxPlusDense {
+    pub fn new(in_features: usize, out_features: usize, rng: &mut SplitMix64, scale: f32) -> Self {
+        let n = out_features * in_features;
+        let mut init = |k: usize| -> Vec<f32> { (0..k).map(|_| rng.next_signed(scale)).collect() };
+        Self {
+            in_features,
+            out_features,
+            w_max: init(n),
+            b_max: vec![0.0; out_features],
+            w_min: init(n),
+            b_min: vec![0.0; out_features],
+        }
+    }
+
+    pub fn forward_exact(&self, x: &[f32]) -> Vec<f32> {
+        let mut out = vec![0.0f32; self.out_features];
+        for j in 0..self.out_features {
+            let row = j * self.in_features;
+            let mut max_v = f32::NEG_INFINITY;
+            let mut min_v = f32::INFINITY;
+            for i in 0..self.in_features {
+                max_v = max_v.max(x[i] + self.w_max[row + i]);
+                min_v = min_v.min(x[i] + self.w_min[row + i]);
+            }
+            out[j] = (self.b_max[j] + max_v) - (self.b_min[j] + min_v);
+        }
+        out
+    }
+
+    /// Saves `PNN\x02` binary format with trailing FIPS 180-4 SHA-256 integrity digest.
+    pub fn save_v2_with_sha256(&self, path: &Path) -> std::io::Result<String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut body = Vec::new();
+        body.extend_from_slice(PNN_V2_MAGIC);
+        body.extend_from_slice(&2u32.to_le_bytes());
+        body.extend_from_slice(&(self.in_features as u32).to_le_bytes());
+        body.extend_from_slice(&(self.out_features as u32).to_le_bytes());
+        for slice in [&self.w_max, &self.b_max, &self.w_min, &self.b_min] {
+            for &v in slice {
+                body.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(&body);
+        let hex = hasher.finalize_hex();
+
+        let mut f = File::create(path)?;
+        f.write_all(&body)?;
+        f.write_all(hex.as_bytes())?;
+        f.flush()?;
+        let _ = f.sync_data();
+        Ok(hex)
+    }
+
+    /// Loads `PNN\x02` binary artifact and fails closed if the SHA-256 trailer mismatches.
+    pub fn load_v2_verified(path: &Path) -> std::io::Result<Self> {
+        let raw = std::fs::read(path)?;
+        if raw.len() < 16 + 64 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "PNNv2 file too short",
+            ));
+        }
+        let split = raw.len() - 64;
+        let (body, trailer) = raw.split_at(split);
+        let expected_hex = std::str::from_utf8(trailer).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid SHA-256 trailer")
+        })?;
+        let mut hasher = Sha256::new();
+        hasher.update(body);
+        let actual_hex = hasher.finalize_hex();
+        if actual_hex != expected_hex {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "PNNv2 SHA-256 integrity verification failed",
+            ));
+        }
+        if &body[0..4] != PNN_V2_MAGIC {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid PNNv2 magic",
+            ));
+        }
+        let in_features = u32::from_le_bytes(body[8..12].try_into().unwrap()) as usize;
+        let out_features = u32::from_le_bytes(body[12..16].try_into().unwrap()) as usize;
+        let mut cursor = 16usize;
+        let mut read_vec = |len: usize| -> Vec<f32> {
+            let mut out = Vec::with_capacity(len);
+            for _ in 0..len {
+                let v = f32::from_le_bytes(body[cursor..cursor + 4].try_into().unwrap());
+                cursor += 4;
+                out.push(v);
+            }
+            out
+        };
+        let n = in_features * out_features;
+        Ok(Self {
+            in_features,
+            out_features,
+            w_max: read_vec(n),
+            b_max: read_vec(out_features),
+            w_min: read_vec(n),
+            b_min: read_vec(out_features),
+        })
+    }
+}
+
+/// BitNet b1.58 ternary weight matrix quantized via absmean scaling:
+/// `gamma = mean(|W|)`, `W_q = clip(round(W / gamma), -1, +1) in {-1, 0, +1}`.
+/// Inference is strictly multiplier-free (additions/subtractions + zero-skipping).
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub struct TernaryBitLinear {
+    pub in_features: usize,
+    pub out_features: usize,
+    pub scale_gamma: f32,
+    pub q_weights: Vec<i8>,
+}
+
+#[allow(dead_code)]
+impl TernaryBitLinear {
+    pub fn quantize_from_f32(in_features: usize, out_features: usize, weights: &[f32]) -> Self {
+        let abs_mean = if weights.is_empty() {
+            1.0
+        } else {
+            weights.iter().map(|w| w.abs()).sum::<f32>() / (weights.len() as f32)
+        }
+        .max(1e-8);
+        let q_weights = weights
+            .iter()
+            .map(|&w| (w / abs_mean).round().clamp(-1.0, 1.0) as i8)
+            .collect();
+        Self {
+            in_features,
+            out_features,
+            scale_gamma: abs_mean,
+            q_weights,
+        }
+    }
+
+    pub fn forward_add_only(&self, x: &[f32]) -> Vec<f32> {
+        let mut out = vec![0.0f32; self.out_features];
+        for (j, slot) in out.iter_mut().enumerate() {
+            let row = j * self.in_features;
+            let mut acc = 0.0f32;
+            for i in 0..self.in_features {
+                match self.q_weights[row + i] {
+                    1 => acc += x[i],
+                    -1 => acc -= x[i],
+                    _ => {}
+                }
+            }
+            *slot = acc * self.scale_gamma;
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::TropicalPolicyStudent;
+    use super::{MinMaxPlusDense, SplitMix64, TernaryBitLinear, TropicalPolicyStudent};
 
     #[test]
     fn test_tropical_student_param_count_and_binary_roundtrip() {
@@ -576,5 +763,41 @@ mod tests {
         assert!((y1 - y2).abs() < 1e-6);
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_tropical_semiring_laws_and_pnn_v2_sha256_integrity() {
+        // Max-Plus semiring (R, max, +) axioms: idempotence & distributivity
+        let (a, b, c) = (2.5f32, -1.2f32, 4.0f32);
+        assert_eq!(a.max(a), a); // idempotence
+        assert_eq!(a.max(b), b.max(a)); // commutativity
+        assert_eq!((a + b.max(c)), (a + b).max(a + c)); // distributivity
+
+        let mut rng = SplitMix64::new(369);
+        let layer = MinMaxPlusDense::new(8, 4, &mut rng, 0.5);
+        let x = [0.1f32, -0.3, 0.7, 0.0, 1.2, -0.8, 0.4, 0.2];
+        let y1 = layer.forward_exact(&x);
+
+        let tmp = std::env::temp_dir().join("moira_test_v2.pnn");
+        let _digest = layer.save_v2_with_sha256(&tmp).expect("save v2");
+        let loaded = MinMaxPlusDense::load_v2_verified(&tmp).expect("load verified v2");
+        assert_eq!(y1, loaded.forward_exact(&x));
+
+        // Flip one byte and confirm fail-closed SHA-256 rejection
+        let mut raw = std::fs::read(&tmp).unwrap();
+        raw[16] ^= 0x04;
+        std::fs::write(&tmp, raw).unwrap();
+        assert!(MinMaxPlusDense::load_v2_verified(&tmp).is_err());
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_bitnet_b158_ternary_bounds_and_add_only_forward() {
+        let weights = [0.0f32, 0.9, -1.1, 0.1, -0.8, 1.3];
+        let layer = TernaryBitLinear::quantize_from_f32(3, 2, &weights);
+        assert!(layer.q_weights.iter().all(|&q| (-1..=1).contains(&q)));
+        assert!(layer.scale_gamma > 0.0);
+        let y = layer.forward_add_only(&[2.0, 3.0, -1.0]);
+        assert!(y.iter().all(|v| v.is_finite()));
     }
 }

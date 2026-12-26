@@ -1,13 +1,23 @@
 # MOIRA
 
-MOIRA is an experimental sequence-model research project. The executable reference lives in `research/` and supports deterministic FP32 training and evaluation on CPU, bounded CUDA capacity probes, and master-retained INT2/INT4/INT8 quantization-aware training. The repository also contains the M1 data and capability foundation: a manifest-first source catalog, bounded record adapters, a capability loom, and an exact 33,032,562-parameter training surface.
+**One single open-weight model** — no split zoos or extra bloat. MOIRA unifies:
+- **Hybrid Attention Core:** `ThreadLocalAttention` (RoPE local window) + `KnotLandmarkAttention` (global landmarks) + **Multi-Head Latent Attention (MLA)** ($r_{\text{KV}} < 1$ compressed KV cache) + vector-decay delta memory (with surprise-gated state updates) + $O(1)$ hashed suffix N-gram lookup + `Aux-Loss-Free MoE`.
+- **Dual Output Heads (Shared Backbone):** Autoregressive **Text/Code LM Head** + multiplier-free **Decision/Policy Head (`Min-Max-Plus PNN\x02` + SHA-256 trailer)** for `AGENT-PANDORA` and any open-source harness.
+- **Multimodal & Adaptive Thinking:** Adaptive-FPS Image/Video/Audio encoder (`src/multimodal.rs`) + always-on adaptive thinking budget + budget-bounded high-res moment re-inspection.
+- **Training Stack:** HuggingFace **`candle`** (`moira-candle/`, CPU & Colab CUDA scaffold) alongside the existing `research/` Python reference and `7 × 3B → 21B` pure `BF16` chunked protocol (`src/chunked_21b.rs`).
 
-The repository does not contain a released trained checkpoint or a 3B model. It does not establish AGI, recursive self-improvement, benchmark gains, production packed-integer kernels, general GPU speedups, or production deployment. Each of those claims requires a later implementation and measured evidence.
+> **Colab Highest Possible Scale (Single GPU):** See [`docs/guides/colab-max-params.md`](docs/guides/colab-max-params.md) for exact VRAM math.
+> - **Free T4 (15 GB):** ~**0.7B** full AdamW / ~**1.8B** BF16+8-bit from scratch / ~**14B–20B** QLoRA / **3B active chunk (12 GB GPU w/ CPU-offloaded moments)**.
+> - **L4 (22.5 GB):** ~**1B** full AdamW / ~**3B** 8-bit from scratch / ~**27B** QLoRA / **3B active chunk (18 GB GPU w/ 8-bit AdamW)**.
+> - **A100-40GB:** ~**2B** full AdamW / ~**5B** 8-bit from scratch / ~**32B–40B** QLoRA.
+> - **A100-80GB:** ~**4B** full AdamW / ~**10B** 8-bit from scratch / ~**70B+** QLoRA (or **27B total / 1–3B active** sparse MoE + host-RAM hashed N-gram table).
 
-The current normative design is
-[`MOIRA Offline Lifelong-Cognition Architecture v1`](docs/architecture/moira-lifelong-v1.md).
-It separates executable proof foundations from the pending daemon, continual
-training, distributed execution, and optimized-kernel milestones.
+The repository does not contain a released trained checkpoint or a trained 21B/27B model. Each published claim must report exact `total_params`, `active_params`, precision, hardware, dataset, and measured evaluator scores.
+
+Normative docs:
+- [`MOIRA Unified Candle Design Spec`](docs/superpowers/specs/2026-12-24-moira-candle-design.md)
+- [`Google Colab Max Parameter Guide`](docs/guides/colab-max-params.md)
+- [`MOIRA Offline Lifelong-Cognition Architecture v1`](docs/architecture/moira-lifelong-v1.md) (historical baseline contracts)
 
 ## What works now
 
@@ -469,7 +479,11 @@ python -m pytest research/tests -p no:cacheprovider
 | `research/configs/m0-smoke.toml` | Checked-in 24,478-parameter smoke configuration |
 | `research/configs/m1-local-int8.toml` | Exact 33,032,562-parameter local INT8-QAT profile |
 | `research/configs/m1-sources.toml` | M1 dataset, model, and evaluation source catalog |
-| `docs/architecture/moira-lifelong-v1.md` | Current normative lifelong-cognition architecture and milestone gates |
+| `docs/superpowers/specs/2026-12-24-moira-candle-design.md` | Current unified MOIRA Candle design spec and formal proofs |
+| `docs/guides/colab-max-params.md` | Google Colab VRAM ceilings (T4/L4/A100) and `7 × 3B → 21B` pure `BF16` protocol |
+| `docs/guides/7x3b-training-curriculum.md` | Individual role, Mode B training recipe, and dataset mapping for all 7 × 3B chunks |
+| `research/configs/chunks-7x3b.toml` | Machine-readable `7 × 3B → 21B` chunk-to-dataset manifest (Colab Pro L4/A100 presets) |
+| `docs/architecture/moira-lifelong-v1.md` | Baseline lifelong-cognition architecture and milestone contracts |
 | `docs/architecture/moira-v0.md` | Superseded v0 design marker |
 | `docs/guides/kaggle-m0.md` | Cell-by-cell Kaggle workflow and artifact rules |
 | `docs/guides/free-compute.md` | Current free compute routes and their limits |
@@ -478,24 +492,35 @@ python -m pytest research/tests -p no:cacheprovider
 | `docs/guides/candidate-worker.md` | Permit, staging, budget, artifact, and isolation contract for candidate work |
 | `docs/guides/lora-candidates.md` | LoRA dataset, training, artifact, and evaluation contract |
 | `kaggle/` | Private Kaggle M2 FP32 train-save-resume script |
-| `src/main.rs` and `Cargo.toml` | Unified 100% Rust CLI (`infer`, `train [--push-hf]`, `colab-agent`, `colab-ctl`, `push-hf`) |
-| `src/decision.rs` | 100% Rust 13,633-parameter `MoiraDecisionModel` (3-6-9 Clotho/Lachesis/Atropos) trainer & native `.safetensors` writer |
-| `src/pnn.rs` | 100% Rust 3,201-parameter `TropicalPolicyStudent` Max-Plus $(\max, +)$ compiler & binary/JSON `.pnn` serializer |
+| `src/main.rs` and `Cargo.toml` | Unified 100% Rust CLI (`infer`, `generate [prompt]`, `train [--push-hf]`, `plan-21b [--export-demo <dir>]`, `colab-agent`, `colab-ctl`, `push-hf`) |
+| `src/moira_v2.rs` | `MultiHeadLatentAttention` (compressed KV cache MLA), `AuxLossFreeMoeRouter`, and dual-head Text + Decision (`MinMaxPlusDense`) module |
+| `src/multimodal.rs` | Adaptive-FPS Image/Video/Audio encoder, adaptive thinking controller, and high-res moment re-inspection planner |
+| `src/chunked_21b.rs` | Pure 16-bit `BF16` RNE conversion, `7 × 3B → 21B` VRAM plan, `0x0000` zero-loss residual stitch, cyclic BCD, TIES merge, and 7-shard `.safetensors` exporter |
+| `src/decision.rs` | 100% Rust `MoiraDecisionModel` (3-6-9 Clotho/Lachesis/Atropos), negation-aware feature encoder, trainer & native `.safetensors` writer |
+| `src/pnn.rs` | 100% Rust `TropicalPolicyStudent`, `MinMaxPlusDense` (`PNN\x02` + SHA-256 trailer), and `TernaryBitLinear` (`{-1, 0, +1}` linear weights) |
+| `src/tsk.rs`, `src/generator.rs` | Vector-decay delta cell (`Rwkv7DeltaCell`) + surprise gate, hashed N-gram lookup (`EngramNgramTable`), and tri-timescale generator |
 | `src/colab.rs` | 100% Rust Antigravity ↔ Google Colab Remote Control Bridge (`colab-agent`, `colab-ctl`) & HF NDJSON Commit client |
-| `src/engine.rs`, `src/memory.rs`, `src/data_sifter.rs` | Native Rust 3-6-9 Clotho/Lachesis/Atropos engine, WAL memory supervisor, and structural token sifter |
+| `src/engine.rs`, `src/memory.rs`, `src/data_sifter.rs` | Native Rust 3-6-9 engine (multiplicative phase PE, damped input-reinjected recurrence, KL early exit), `MWAL` CRC-32 memory supervisor, and token sifter |
+| `moira-candle/` | HuggingFace `candle` (`cpu` / `--features cuda`) trainer **scaffold** with `--chunk 1..7` BF16 shard export and `--merge-7x3b <dir>` |
 
 ## 100% Rust Engine, Trainer & Colab Remote Control (`moira v0.2.0`)
 
-```powershell
+```bash
 # Run unit tests & build release binary
-cargo test
+cargo test --locked
 cargo build --release
 
-# Train 13,633-param MOIRA 3-6-9 Teacher + 3,201-param Tropical .pnn Student and upload to Hugging Face Hub
+# Train MOIRA 3-6-9 Teacher + Tropical .pnn Student and upload to Hugging Face Hub
 cargo run --release -- train --push-hf
 
 # Run on-device 3-6-9 inference + zero-multiplication Tropical .pnn policy check
 cargo run --release -- infer
+
+# Generate with the tri-timescale sequence engine
+cargo run --release -- generate "fn reason(state) ->"
+
+# Inspect 7 × 3B → 21B pure BF16 VRAM plan & export 7 demo safetensors shards + index
+cargo run --release -- plan-21b --export-demo /tmp/moira_21b_bf16
 
 # Control Google Colab GPU remotely from Antigravity
 cargo run --release -- colab-ctl status
@@ -504,30 +529,36 @@ cargo run --release -- colab-ctl exec "cargo run --release -- train --push-hf" -
 
 ## Research boundary
 
-The current architecture uses exact root-relative threefold growth. Its shipped
-research root is 33,032,562 parameters; a future exact
-3,000,000,000-parameter root would be a separate lineage. The current M1 work
-covers source contracts, capability boundaries, a fixed 33M inspection
-surface, equal-parameter ablations, bounded text training, and checkpointed
-capability-prefix training. It does not establish a long stable M1 curve, a
-trained larger lineage, lifelong autonomy, or any AGI claim.
+The repository does not contain a released trained checkpoint or a trained
+21B/27B model. The Rust modules implement and unit-test the mathematical
+building blocks, formats, and `7 × 3B → 21B` BF16 sharding/merging protocols;
+`moira-candle/` is an unbuilt trainer scaffold targeting Colab CUDA. The Python
+M1 lineage uses exact root-relative threefold growth rooted at 33,032,562
+parameters. Nothing here claims lifelong autonomy or AGI.
 
 For a hosted notebook run, follow the [Kaggle M0 guide](docs/guides/kaggle-m0.md).
-For model, control, learning, growth, and deployment contracts, read the
+For the unified MOIRA architecture and proofs, read the
+[MOIRA Unified Candle Design Spec](docs/superpowers/specs/2026-12-24-moira-candle-design.md).
+For baseline lifelong-cognition contracts, read the
 [MOIRA Offline Lifelong-Cognition Architecture v1](docs/architecture/moira-lifelong-v1.md).
 
 ## License
 
 MOIRA is available under the [GNU General Public License v3.0 (GPL-3.0-or-later)](LICENSE).
 
-
 ## Colab GPU Trainer & Hugging Face Hub (`anisayakmitra-in/FATE-O-SISTERS`)
 
 - **Hugging Face Model Repository:** [`https://huggingface.co/anisayakmitra-in/FATE-O-SISTERS`](https://huggingface.co/anisayakmitra-in/FATE-O-SISTERS)
-- **Colab Trainer Script:** `scripts/train_moira_colab.py`
-- **Colab Notebook:** `notebooks/train_moira_colab.ipynb`
+- **Colab Max-Parameter & 7 × 3B → 21B BF16 Guide:** [`docs/guides/colab-max-params.md`](docs/guides/colab-max-params.md)
+- **Candle Trainer Scaffold (Rust, `cpu` / `cuda`):** `moira-candle/`
+- **Legacy Python Colab Reference:** `scripts/train_moira_colab.py` & `notebooks/train_moira_colab.ipynb`
 
-`scripts/train_moira_colab.py` supports two scales (`--scale 3b` and `--scale m2`):
+To run the `7 × 3B → 21B` pure `BF16` workflow across Colab sessions using `moira-candle/` (requires authenticating `google-colab-cli` in your own terminal):
 
-1. **Stage 1 (`--scale 3b` default):** Trains the **3.04B Joint Decision + Text Architecture** (`44 × (TSKBlock + SwiGLUFFN)` + `Mean+Max Knot` landmarks + `Pulse` 30D homeostatic state + `Moira369PulseHead`) in `bfloat16` with `AdamW8bit` and exports 4GB-sharded `safetensors` (`moira_3b/`).
-2. **Stage 2:** Trains the standalone 13,633-parameter **3-6-9 `MoiraDecisionModel`**, distills the zero-multiplication 3,201-parameter **`TropicalPolicyStudent` (`model_decision.pnn`)** for Rust (`AGENT-PANDORA`), and pushes the bundle to `anisayakmitra-in/FATE-O-SISTERS`.
+```bash
+cd moira-candle
+for k in 1 2 3 4 5 6 7; do
+  cargo run --release --features cuda -- --chunk "$k"
+done
+cargo run --release -- --merge-7x3b moira_21b_hf
+```

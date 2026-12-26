@@ -66,14 +66,18 @@ impl Generator {
     fn sample_token(logits: &[f32], temperature: f32, top_p: f32, rng: &mut SplitMix64) -> u32 {
         let temp = temperature.max(1e-4);
         let max_val = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        
+
         let mut indexed_probs: Vec<(usize, f32)> = logits
             .iter()
             .enumerate()
             .map(|(idx, &val)| (idx, ((val - max_val) / temp).exp()))
             .collect();
-            
-        let sum_exp: f32 = indexed_probs.iter().map(|(_, p)| *p).sum::<f32>().max(1e-12);
+
+        let sum_exp: f32 = indexed_probs
+            .iter()
+            .map(|(_, p)| *p)
+            .sum::<f32>()
+            .max(1e-12);
         for (_, p) in &mut indexed_probs {
             *p /= sum_exp;
         }
@@ -131,7 +135,8 @@ impl Generator {
                 logits[v] = dot;
             }
 
-            let next_token = Self::sample_token(&logits, config.temperature, config.top_p, &mut rng);
+            let next_token =
+                Self::sample_token(&logits, config.temperature, config.top_p, &mut rng);
             tokens.push(next_token);
 
             // Stop at newline or null terminator in byte mode

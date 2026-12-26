@@ -9,12 +9,15 @@
 //   - `colab-ctl <status|logs|exec|kill|ping|pull|pair>`: Control Google Colab from Antigravity
 //   - `push-hf`: Upload compiled `.safetensors` and `.pnn` artifacts to Hugging Face Hub
 
+mod chunked_21b;
 mod colab;
 mod data_sifter;
 mod decision;
 mod engine;
 mod generator;
 mod memory;
+mod moira_v2;
+mod multimodal;
 mod pnn;
 mod tsk;
 
@@ -57,7 +60,12 @@ fn run_inference_demo() -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "TSK Backbone ({} params): Thread+Spool+Knot+SwiGLU verified | Pulse 30D norm = {:.4}",
         tsk_backbone.param_count(),
-        pulse_c.iter().zip(pulse_a.iter()).map(|(a, b)| a * a + b * b).sum::<f32>().sqrt()
+        pulse_c
+            .iter()
+            .zip(pulse_a.iter())
+            .map(|(a, b)| a * a + b * b)
+            .sum::<f32>()
+            .sqrt()
     );
 
     let bin_pnn = Path::new("moira_artifacts/model_decision.bin.pnn");
@@ -111,7 +119,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             colab::run_colab_ctl(DEFAULT_REPO_ID, &args[1..])?;
         }
         "generate" => {
-            let prompt = args.get(1).map(String::as_str).unwrap_or("fn reason(state) ->");
+            let prompt = args
+                .get(1)
+                .map(String::as_str)
+                .unwrap_or("fn reason(state) ->");
             println!("Generating with MOIRA Tri-Timescale Sequence Engine...");
             println!("Prompt: \"{prompt}\"");
 
@@ -126,8 +137,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("  Fast (12D)     : {:?}", &pulse[12..24]);
             println!("  Slow (6D)      : {:?}", &pulse[24..30]);
         }
+        "plan-21b" => {
+            let plan = chunked_21b::Chunked21BVramPlan::compute_default();
+            println!("{}", serde_json::to_string_pretty(&plan)?);
+            if let Some(pos) = args.iter().position(|a| a == "--export-demo") {
+                let out_dir = args
+                    .get(pos + 1)
+                    .map(Path::new)
+                    .unwrap_or_else(|| Path::new("moira_21b_bf16_shards"));
+                let stack = chunked_21b::MoiraChunkedStack::new_7_chunks(32, 64, 369);
+                let idx = stack.export_hf_7_shards(out_dir)?;
+                println!(
+                    "[OK] Exported {} BF16 shards + model.safetensors.index.json to {}",
+                    idx.shard_sha256.len(),
+                    out_dir.display()
+                );
+            }
+        }
         other => {
-            eprintln!("Unknown subcommand '{other}'. Supported: infer | generate [prompt] | train [--push-hf] | colab-agent | colab-ctl | push-hf");
+            eprintln!(
+                "Unknown subcommand '{other}'. Supported: infer | generate [prompt] | train [--push-hf] | plan-21b [--export-demo <dir>] | colab-agent | colab-ctl | push-hf"
+            );
             std::process::exit(2);
         }
     }
