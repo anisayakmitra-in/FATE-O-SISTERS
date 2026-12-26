@@ -505,3 +505,107 @@ purpose = "defensive-threat-intelligence-detection-and-technique-reasoning"
 revision = "6cda5ad8462c79e14fbb872f4e09059b18e0cfc4"
 license_verified = true
 notes = "Use versioned STIX objects with descriptions and reproduce MITRE's copyright designation and license. Hold out complete ATT&CK releases to test temporal generalization."
+
+[[sources]]
+source_id = "bigcode-the-stack-smol"
+kind = "hf-dataset"
+uri = "hf://datasets/bigcode/the-stack-smol"
+license = "per-repo-permissive-with-stack-terms"
+license_url = "https://huggingface.co/datasets/bigcode/the-stack-smol"
+modality = "code"
+purpose = "multilanguage-permissive-source-code-pretraining"
+revision = "main"
+config = "default"
+split = "train"
+row_count = 300000
+license_verified = false
+notes = "10K samples each across 30 languages (including rust, python, c, c++, shell). Requires accepting HF repository terms; preserve per-row repository licenses and honor removal updates."
+
+[[sources]]
+source_id = "openai-humaneval"
+kind = "hf-dataset"
+uri = "hf://datasets/openai/openai_humaneval"
+license = "MIT"
+license_url = "https://huggingface.co/datasets/openai/openai_humaneval"
+modality = "evaluation"
+purpose = "held-out-code-generation-verification"
+revision = "main"
+config = "openai_humaneval"
+split = "test"
+row_count = 164
+license_verified = true
+notes = "Keep test split strictly held out from training."
+
+[[sources]]
+source_id = "circl-vulnerability-cwe-patch"
+kind = "hf-dataset"
+uri = "hf://datasets/CIRCL/vulnerability-cwe-patch"
+license = "mixed-upstream-patch-terms"
+license_url = "https://huggingface.co/datasets/CIRCL/vulnerability-cwe-patch"
+modality = "cyber"
+purpose = "defensive-cwe-triage-and-remediation-patch-pairs"
+revision = "main"
+config = "default"
+split = "train"
+row_count = 39260
+license_verified = false
+notes = "39,260 vulnerabilities and 49,001 associated patches from CVE/GHSA feeds. Defensive remediation only; verify upstream commit licenses and keep temporal/vulnerability-ID holdouts."
+
+[[sources]]
+source_id = "nous-hermes-function-calling-v1"
+kind = "hf-dataset"
+uri = "hf://datasets/NousResearch/hermes-function-calling-v1"
+license = "Apache-2.0"
+license_url = "https://huggingface.co/datasets/NousResearch/hermes-function-calling-v1"
+modality = "text"
+purpose = "structured-json-and-tool-calling-trajectories"
+revision = "main"
+config = "default"
+split = "train"
+license_verified = false
+notes = "Card declares Apache-2.0; review upstream synthetic provenance before commercial redistribution. Normalize into MOIRA canonical action manifests before training."
+
+[[sources]]
+source_id = "allenai-qasper"
+kind = "hf-dataset"
+uri = "hf://datasets/allenai/qasper"
+license = "CC-BY-4.0"
+license_url = "https://huggingface.co/datasets/allenai/qasper"
+modality = "text"
+purpose = "scientific-paper-evidence-grounded-qa"
+revision = "main"
+config = "default"
+split = "train"
+row_count = 5049
+license_verified = true
+notes = "5,049 practitioner-written QA pairs with supporting evidence spans over 1,585 research papers. Retain CC-BY-4.0 attribution."
+
+[[sources]]
+source_id = "huggingfacefv-finevideo"
+kind = "hf-dataset"
+uri = "hf://datasets/HuggingFaceFV/finevideo"
+license = "CC-BY-and-original-cc-terms"
+license_url = "https://huggingface.co/datasets/HuggingFaceFV/finevideo"
+modality = "vision-text"
+purpose = "annotated-video-understanding-and-moment-selection"
+revision = "main"
+config = "default"
+split = "train"
+row_count = 43000
+license_verified = false
+notes = "43K Creative Commons videos (~3.4K hours) with rich annotations. Use a deterministic slice and preserve each original video's CC license."
+
+[[sources]]
+source_id = "cohere-aya-dataset"
+kind = "hf-dataset"
+uri = "hf://datasets/CohereForAI/aya_dataset"
+license = "Apache-2.0"
+license_url = "https://huggingface.co/datasets/CohereForAI/aya_dataset"
+modality = "text"
+purpose = "multilingual-human-annotated-instruction-sft"
+revision = "main"
+config = "default"
+split = "train"
+row_count = 204114
+license_verified = true
+notes = "204,114 human-annotated instructions across 65 languages. Filter deterministically to the top 30 most-used languages for Chunk 7."

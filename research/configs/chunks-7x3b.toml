@@ -40,7 +40,7 @@ sources = ["open-web-math", "nvidia-openmathinstruct-2", "deepseek-r1-openr1-mat
 eval_holdouts = ["openai-gsm8k"]
 replay_chunks = []
 planned_gaps = []
-status = "planned"
+status = "ready_for_data_prep"
 
 [[chunks]]
 chunk_id = 2
@@ -49,11 +49,11 @@ shard_file = "model-00002-of-00007.safetensors"
 role = "Code generation, debugging, compiler/type reasoning, and systems engineering"
 loss_type = "causal_lm_plus_fim"
 decision_head_weight = 0.0
-sources = ["nvidia-opencode-reasoning"]
-eval_holdouts = []
+sources = ["nvidia-opencode-reasoning", "bigcode-the-stack-smol"]
+eval_holdouts = ["openai-humaneval"]
 replay_chunks = [{ chunk_id = 1, ratio = 0.12 }]
-planned_gaps = ["permissive-rust-python-c-code-slice", "humaneval-or-local-rust-test-holdout"]
-status = "planned"
+planned_gaps = []
+status = "ready_for_data_prep"
 
 [[chunks]]
 chunk_id = 3
@@ -62,11 +62,11 @@ shard_file = "model-00003-of-00007.safetensors"
 role = "Defensive security triage, secure-code review, remediation, MITRE ATT&CK mapping, OSINT synthesis"
 loss_type = "causal_lm_plus_cyber_capsule"
 decision_head_weight = 0.0
-sources = ["github-advisory-database", "mitre-attack-stix"]
+sources = ["github-advisory-database", "mitre-attack-stix", "circl-vulnerability-cwe-patch"]
 eval_holdouts = []
 replay_chunks = [{ chunk_id = 1, ratio = 0.05 }, { chunk_id = 2, ratio = 0.05 }]
-planned_gaps = ["reviewed-defensive-cwe-patch-pairs"]
-status = "planned"
+planned_gaps = []
+status = "ready_for_data_prep"
 
 [[chunks]]
 chunk_id = 4
@@ -75,24 +75,24 @@ shard_file = "model-00004-of-00007.safetensors"
 role = "Dual-head canonical JSON actions (speak/ask_user/use_tool/finish) and PNNv2 tropical decision head"
 loss_type = "dual_head_action_and_decision"
 decision_head_weight = 1.0
-sources = ["zai-longcite-45k", "huggingface-smol-smoltalk"]
+sources = ["zai-longcite-45k", "huggingface-smol-smoltalk", "nous-hermes-function-calling-v1"]
 eval_holdouts = []
 replay_chunks = [{ chunk_id = 2, ratio = 0.08 }]
-planned_gaps = ["consented-multi-step-agent-tool-permit-trajectories"]
-status = "planned"
+planned_gaps = []
+status = "ready_for_data_prep"
 
 [[chunks]]
 chunk_id = 5
 domain = "chunk_5_science_deep_research"
 shard_file = "model-00005-of-00007.safetensors"
-role = "Long-context citation-grounded research (MLA + Engram), scientific synthesis, graph/time-series/robotics capsules"
+role = "Long-context citation-grounded research (MLA + hashed N-gram lookup), scientific synthesis, graph/time-series/robotics capsules"
 loss_type = "causal_lm_plus_feature_capsule"
 decision_head_weight = 0.0
-sources = ["zai-longcite-45k", "lerobot-pusht", "open-graph-benchmark"]
+sources = ["zai-longcite-45k", "allenai-qasper", "lerobot-pusht", "open-graph-benchmark"]
 eval_holdouts = []
 replay_chunks = [{ chunk_id = 1, ratio = 0.05 }, { chunk_id = 4, ratio = 0.05 }]
-planned_gaps = ["open-license-scientific-qa-abstracts"]
-status = "planned"
+planned_gaps = []
+status = "ready_for_data_prep"
 
 [[chunks]]
 chunk_id = 6
@@ -101,11 +101,11 @@ shard_file = "model-00006-of-00007.safetensors"
 role = "Image, adaptive-FPS 3D video tubelet, and audio spectrogram fusion on RMS sphere + moment re-inspection"
 loss_type = "multimodal_sphere_alignment_and_qa"
 decision_head_weight = 0.0
-sources = ["spawning-pd12m", "chartqa", "facebook-voxpopuli", "google-fleurs", "polyai-minds14"]
+sources = ["spawning-pd12m", "chartqa", "huggingfacefv-finevideo", "facebook-voxpopuli", "google-fleurs", "polyai-minds14"]
 eval_holdouts = []
 replay_chunks = [{ chunk_id = 4, ratio = 0.05 }]
-planned_gaps = ["permissive-timestamped-video-qa-corpus"]
-status = "planned"
+planned_gaps = []
+status = "ready_for_data_prep"
 
 [[chunks]]
 chunk_id = 7
@@ -114,7 +114,7 @@ shard_file = "model-00007-of-00007.safetensors"
 role = "Final instruction-following and coding/decision dialogue across top 30 most-used languages + cyclic BCD sweep"
 loss_type = "instruction_sft_plus_bcd_consolidation"
 decision_head_weight = 0.25
-sources = ["huggingface-smol-smoltalk", "google-fleurs", "polyai-minds14"]
+sources = ["huggingface-smol-smoltalk", "cohere-aya-dataset", "google-fleurs", "polyai-minds14"]
 eval_holdouts = []
 replay_chunks = [
   { chunk_id = 1, ratio = 0.06 },
@@ -124,5 +124,5 @@ replay_chunks = [
   { chunk_id = 5, ratio = 0.05 },
   { chunk_id = 6, ratio = 0.05 },
 ]
-planned_gaps = ["permissive-top-30-languages-coding-instruction-sft"]
-status = "planned"
+planned_gaps = []
+status = "ready_for_data_prep"
