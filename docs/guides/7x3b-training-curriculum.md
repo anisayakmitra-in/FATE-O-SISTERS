@@ -27,12 +27,12 @@ Machine-readable manifest: [`research/configs/chunks-7x3b.toml`](../../research/
 | Chunk | Domain ID | Shard | Individual Role | Existing Datasets (`m1-sources.toml`) | Eval Holdout / Gap |
 | :---: | :--- | :--- | :--- | :--- | :--- |
 | **1** | `chunk_1_math_formal_logic` | `model-00001-of-00007.safetensors` | Symbolic math, proofs, and step-by-step reasoning foundation (calibrates latent recurrence depth & Gibbs KL exit). | `open-web-math`, `nvidia-openmathinstruct-2`, `deepseek-r1-openr1-math-220k` | Eval: `openai-gsm8k` (`test`) |
-| **2** | `chunk_2_systems_rust_code` | `model-00002-of-00007.safetensors` | Code generation, debugging, compiler/type reasoning, and systems engineering (Rust, Python, C, Shell). | `nvidia-opencode-reasoning` (+ 10–15% Chunk 1 replay) | **Gap:** permissive Rust/Python/C repo slice |
-| **3** | `chunk_3_cybersecurity_osint` | `model-00003-of-00007.safetensors` | Defensive security only: CVE/advisory triage, secure-code review, remediation, MITRE ATT&CK mapping, OSINT synthesis. | `github-advisory-database`, `mitre-attack-stix` (+ 10% Chunk 1–2 replay) | **Gap:** reviewed defensive patch/CWE pairs; temporal holdout |
-| **4** | `chunk_4_agent_decision_policy` | `model-00004-of-00007.safetensors` | Dual-head agency & safety brain: canonical JSON actions (`speak`/`ask_user`/`use_tool`/`finish`) + `MinMaxPlusDense` (`PNN\x02`) approval/safety head. | `zai-longcite-45k`, `huggingface-smol-smoltalk` (fixture only: `agent-trajectories.manifest.json`) | **Gap:** consented multi-step tool/permit trajectories |
-| **5** | `chunk_5_science_deep_research` | `model-00005-of-00007.safetensors` | Long-context citation-grounded research (MLA KV cache + hashed N-gram lookup), scientific synthesis, graph/time-series/robotics capsules. | `zai-longcite-45k`, `lerobot-pusht`, `open-graph-benchmark` (+ 10% Chunk 1+4 replay) | **Gap:** open-license scientific QA / paper abstracts |
-| **6** | `chunk_6_multimodal_vision_video_audio` | `model-00006-of-00007.safetensors` | Image, adaptive-FPS 3D video tubelet, and audio spectrogram fusion on the $\sqrt{d_{\text{model}}}$ RMS sphere + high-res moment re-inspection. | `spawning-pd12m`, `chartqa`, `facebook-voxpopuli`, `google-fleurs`, `polyai-minds14` | **Gap:** timestamped video QA / caption corpus |
-| **7** | `chunk_7_multilingual_reasoning_dialogue` | `model-00007-of-00007.safetensors` | Integration, instruction-following, and clean coding/decision dialogue across the **top 30 most-used languages** + final cyclic BCD sweep trigger. | `huggingface-smol-smoltalk`, `google-fleurs`, `polyai-minds14` (+ 5–8% each Chunk 1–6 replay) | **Gap:** permissive top-30-language coding & instruction SFT |
+| **2** | `chunk_2_systems_rust_code` | `model-00002-of-00007.safetensors` | Code generation, debugging, compiler/type reasoning, and systems engineering (Rust, Python, C, Shell). | `nvidia-opencode-reasoning`, `bigcode-the-stack-smol` (+ 12% Chunk 1 replay) | Eval: `openai-humaneval` (`test`) |
+| **3** | `chunk_3_cybersecurity_osint` | `model-00003-of-00007.safetensors` | Defensive security only: CVE/advisory triage, secure-code review, remediation, MITRE ATT&CK mapping, OSINT synthesis. | `github-advisory-database`, `mitre-attack-stix`, `circl-vulnerability-cwe-patch` (+ 10% Chunk 1–2 replay) | Temporal / CVE-ID holdout |
+| **4** | `chunk_4_agent_decision_policy` | `model-00004-of-00007.safetensors` | Dual-head agency & safety brain: canonical JSON actions (`speak`/`ask_user`/`use_tool`/`finish`) + `MinMaxPlusDense` (`PNN\x02`) approval/safety head. | `zai-longcite-45k`, `huggingface-smol-smoltalk`, `nous-hermes-function-calling-v1` (+ 8% Chunk 2 replay) | Fixture: `agent-trajectories.manifest.json` |
+| **5** | `chunk_5_science_deep_research` | `model-00005-of-00007.safetensors` | Long-context citation-grounded research (MLA KV cache + hashed N-gram lookup), scientific synthesis, graph/time-series/robotics capsules. | `zai-longcite-45k`, `allenai-qasper`, `lerobot-pusht`, `open-graph-benchmark` (+ 10% Chunk 1+4 replay) | Verify per-graph license |
+| **6** | `chunk_6_multimodal_vision_video_audio` | `model-00006-of-00007.safetensors` | Image, adaptive-FPS 3D video tubelet, and audio spectrogram fusion on the $\sqrt{d_{\text{model}}}$ RMS sphere + high-res moment re-inspection. | `spawning-pd12m`, `chartqa`, `huggingfacefv-finevideo`, `facebook-voxpopuli`, `google-fleurs`, `polyai-minds14` | Preserve per-row CC licenses |
+| **7** | `chunk_7_multilingual_reasoning_dialogue` | `model-00007-of-00007.safetensors` | Integration, instruction-following, and clean coding/decision dialogue across the **top 30 most-used languages** + final cyclic BCD sweep trigger. | `huggingface-smol-smoltalk`, `cohere-aya-dataset`, `google-fleurs`, `polyai-minds14` (+ replay Chunks 1–6) | Filter `aya_dataset` to top 30 langs |
 
 ---
 
@@ -46,27 +46,25 @@ Machine-readable manifest: [`research/configs/chunks-7x3b.toml`](../../research/
 - **License obligations (preserve in JSONL manifests):**
   - `HuggingFaceM4/ChartQA`: `GPL-3.0` (compatible with MOIRA `GPL-3.0-or-later`; note separately for commercial redistribution).
   - `facebook/voxpopuli`: `CC0-1.0` + European Parliament legal notice.
-  - `nvidia/OpenCodeReasoning` & `Spawning/PD12M`: preserve per-row license fields.
+  - `nvidia/OpenCodeReasoning`, `Spawning/PD12M`, `bigcode/the-stack-smol`, `CIRCL/vulnerability-cwe-patch`, `HuggingFaceFV/finevideo`: preserve per-row/upstream licenses.
+  - `NousResearch/hermes-function-calling-v1`: card declares `Apache-2.0`; verify upstream provenance before commercial redistribution.
 
 ---
 
-## 4. Colab Pro Execution Loop
+## 4. Colab Pro Automated Setup & Runner Scripts
 
 ```bash
-cd moira-candle
-# Train each 3B BF16 chunk sequentially (Colab Pro L4/A100):
-for k in 1 2 3 4 5 6 7; do
-  cargo run --release --features cuda -- \
-    --chunk "$k" \
-    --data "data/chunk_${k}.jsonl" \
-    --preset pro-l4
-done
+# 1. One-time environment setup on a Colab Pro L4/A100 runtime:
+bash scripts/setup_colab_pro_moira.sh
 
-# Optional low-LR cyclic BCD consolidation pass (one 3B shard active at a time):
-cargo run --release --features cuda -- --chunk 1 --bcd-sweep --resume-shard moira_21b_hf/model-00001-of-00007.safetensors
+# 2. Run a single 3B BF16 chunk (automatically backs up shard + SHA-256 to Drive/HF if configured):
+bash scripts/run_chunk_colab_pro.sh --chunk 1 --preset pro-l4
 
-# Generate HuggingFace sharded index binding all 7 BF16 shards:
-cargo run --release -- --merge-7x3b moira_21b_hf
+# 3. Optional low-LR cyclic BCD consolidation pass:
+bash scripts/run_chunk_colab_pro.sh --chunk 1 --preset pro-l4 --bcd-sweep
+
+# 4. Merge all 7 completed BF16 shards into model.safetensors.index.json:
+bash scripts/run_chunk_colab_pro.sh --merge
 ```
 
 > Save each completed `model-0000k-of-00007.safetensors` shard + SHA-256 digest to Google Drive or Hugging Face Hub (`anisayakmitra-in/FATE-O-SISTERS`) immediately after each Colab Pro session.
