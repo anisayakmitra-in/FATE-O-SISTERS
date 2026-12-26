@@ -13,6 +13,9 @@ CANDLE_DIR="${REPO_ROOT}/moira-candle"
 
 CHUNK=""
 PRESET=""
+SCALE="3b-chunk"
+STEPS=""
+BATCH_SIZE=""
 DATA_PATH=""
 DRIVE_DIR=""
 BCD_SWEEP=0
@@ -23,14 +26,17 @@ USE_CUDA=1
 usage() {
   cat <<EOF
 Usage:
-  bash scripts/run_chunk_colab_pro.sh --chunk <1..7> [--preset pro-l4|pro-a100|fallback-t4] [--data <jsonl>] [--bcd-sweep] [--drive-dir <path>] [--cpu] [--dry-run]
-  bash scripts/run_chunk_colab_pro.sh --merge [--drive-dir <path>] [--dry-run]
+  bash scripts/run_chunk_colab_pro.sh --chunk <1..7> [--scale smoke|dev|3b-chunk] [--steps <N>] [--batch-size <N>] [--preset pro-l4|pro-a100|fallback-t4] [--data <jsonl>] [--bcd-sweep] [--drive-dir <path>] [--cpu] [--dry-run]
+  bash scripts/run_chunk_colab_pro.sh --merge [--scale smoke|dev|3b-chunk] [--drive-dir <path>] [--dry-run]
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --chunk) CHUNK="${2:-}"; shift 2 ;;
+    --scale) SCALE="${2:-}"; shift 2 ;;
+    --steps) STEPS="${2:-}"; shift 2 ;;
+    --batch-size) BATCH_SIZE="${2:-}"; shift 2 ;;
     --preset) PRESET="${2:-}"; shift 2 ;;
     --data) DATA_PATH="${2:-}"; shift 2 ;;
     --drive-dir) DRIVE_DIR="${2:-}"; shift 2 ;;
@@ -49,7 +55,7 @@ if [[ "$USE_CUDA" -eq 1 ]]; then
 fi
 
 if [[ "$MERGE_ONLY" -eq 1 ]]; then
-  CMD=(cargo run --release "${FEATURES_ARGS[@]}" -- --merge-7x3b "$OUT_DIR")
+  CMD=(cargo run --release "${FEATURES_ARGS[@]}" -- --scale "$SCALE" --merge-7x3b "$OUT_DIR")
   echo "Merge command: (cd $CANDLE_DIR && ${CMD[*]})"
   if [[ "$DRY_RUN" -eq 0 ]]; then
     (cd "$CANDLE_DIR" && "${CMD[@]}")
@@ -87,8 +93,14 @@ esac
 
 SHARD_NAME="$(printf "model-%05d-of-00007.safetensors" "$CHUNK")"
 SHARD_PATH="${OUT_DIR}/${SHARD_NAME}"
-CMD=(cargo run --release "${FEATURES_ARGS[@]}" -- --chunk "$CHUNK" --preset "$PRESET")
+CMD=(cargo run --release "${FEATURES_ARGS[@]}" -- --chunk "$CHUNK" --scale "$SCALE" --preset "$PRESET")
 
+if [[ -n "$STEPS" ]]; then
+  CMD+=(--steps "$STEPS")
+fi
+if [[ -n "$BATCH_SIZE" ]]; then
+  CMD+=(--batch-size "$BATCH_SIZE")
+fi
 if [[ -z "$DATA_PATH" && -f "${REPO_ROOT}/data/chunk_${CHUNK}.jsonl" ]]; then
   DATA_PATH="${REPO_ROOT}/data/chunk_${CHUNK}.jsonl"
 fi
@@ -102,7 +114,7 @@ if [[ "$BCD_SWEEP" -eq 1 ]]; then
   fi
 fi
 
-echo "=== MOIRA Chunk ${CHUNK}/7 (preset=${PRESET}, bcd_sweep=${BCD_SWEEP}) ==="
+echo "=== MOIRA Chunk ${CHUNK}/7 (scale=${SCALE}, preset=${PRESET}, bcd_sweep=${BCD_SWEEP}) ==="
 echo "Command: (cd $CANDLE_DIR && ${CMD[*]})"
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
