@@ -52,20 +52,16 @@ fi
 # 4. Prepare local working directories for BF16 shards and normalized JSONL data
 mkdir -p "$REPO_ROOT/data" "$REPO_ROOT/moira_21b_hf"
 
-# 5. Check optional Python dataset helpers
-if command -v python3 >/dev/null 2>&1; then
-  python3 -c "import tomllib; print('python3 tomllib: OK')" 2>/dev/null || echo "NOTE: Python <3.11 detected; install tomli if parsing TOML manifests."
-fi
-
-# 6. Verify MOIRA root Rust crate compiles & check 7x3B BF16 VRAM plan
+# 5. Verify MOIRA root Rust crate compiles & check 7x3B BF16 VRAM plan
 echo "Verifying MOIRA 7x3B BF16 VRAM plan..."
 cargo run --quiet --locked -- plan-21b
 
 cat <<EOF
 
-=== Setup Complete ===
+=== Setup Complete (100% Pure Rust) ===
 Next steps:
-  1. Verify research/configs/chunks-7x3b.toml and stage normalized JSONL slices into data/chunk_<k>.jsonl
+  1. Prepare normalized JSONL slice in pure Rust:
+       cargo run --release --locked -- prepare-data --chunk 1 --max-rows 5000 --out data/chunk_1.jsonl
   2. Run a chunk on Colab Pro:
        bash scripts/run_chunk_colab_pro.sh --chunk 1 --preset $PRESET
   3. Back up shards to Google Drive immediately after each session (6.0 GB per BF16 shard).

@@ -21,3 +21,5 @@ research/runs/
 /moira_wal.bin
 /moira_artifacts/*.safetensors
 /moira_artifacts/*.bin.pnn
+
+moira-candle/target/

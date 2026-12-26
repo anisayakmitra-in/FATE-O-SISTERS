@@ -58,27 +58,82 @@ pub enum PolicyDecision {
     Deny,
 }
 
-/// Fail-closed capability gate with single-use digest-bound permits and replay prevention.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GuardrailMode {
+    Enabled,
+    Disabled,
+}
+
+impl GuardrailMode {
+    pub fn parse(s: &str) -> Self {
+        match s.to_ascii_lowercase().as_str() {
+            "off" | "0" | "false" | "disabled" => Self::Disabled,
+            _ => Self::Enabled,
+        }
+    }
+
+    pub fn from_env() -> Self {
+        std::env::var("MOIRA_GUARDRAIL")
+            .map(|v| Self::parse(&v))
+            .unwrap_or(Self::Enabled)
+    }
+}
+
+/// Capability gate with Guardrail ON/OFF toggle (works standalone or under external harnesses).
+///
+/// - `GuardrailMode::Enabled` (default): fail-closed — unregistered tools denied; side-effecting
+///   calls require a single-use SHA-256 bound approval permit.
+/// - `GuardrailMode::Disabled` (`--guardrail off` / `MOIRA_GUARDRAIL=off`): pass-through mode so
+///   operators or external harnesses can manage their own policy layer while retaining digests.
 #[allow(dead_code)]
-#[derive(Default)]
 pub struct OpenToolGate {
+    guardrail: GuardrailMode,
     registered_tools: BTreeSet<String>,
     consumed_permits: BTreeSet<String>,
+}
+
+impl Default for OpenToolGate {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[allow(dead_code)]
 impl OpenToolGate {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_guardrail(GuardrailMode::Enabled)
+    }
+
+    pub fn with_guardrail(guardrail: GuardrailMode) -> Self {
+        Self {
+            guardrail,
+            registered_tools: BTreeSet::new(),
+            consumed_permits: BTreeSet::new(),
+        }
+    }
+
+    /// Initializes gate honoring `MOIRA_GUARDRAIL=on|off` for external harness integration.
+    pub fn from_env() -> Self {
+        Self::with_guardrail(GuardrailMode::from_env())
+    }
+
+    pub fn set_guardrail(&mut self, mode: GuardrailMode) {
+        self.guardrail = mode;
+    }
+
+    pub fn guardrail_mode(&self) -> GuardrailMode {
+        self.guardrail
     }
 
     pub fn register_tool(&mut self, name: impl Into<String>) {
         self.registered_tools.insert(name.into());
     }
 
-    /// Evaluates policy before execution: unregistered tools denied; dry-runs & read-only allowed;
-    /// side-effecting calls require an explicit single-use permit.
+    /// Evaluates policy before execution.
     pub fn evaluate(&self, inv: &ToolInvocation) -> PolicyDecision {
+        if self.guardrail == GuardrailMode::Disabled {
+            return PolicyDecision::Allow;
+        }
         if !self.registered_tools.contains(&inv.tool_name) {
             return PolicyDecision::Deny;
         }
@@ -89,13 +144,16 @@ impl OpenToolGate {
     }
 
     /// Consumes a single-use approval permit bound to `inv.request_digest()`.
-    /// Rejects expired, mismatched, or replayed permits fail-closed.
+    /// When `GuardrailMode::Disabled`, succeeds immediately without requiring a permit.
     pub fn authorize_with_permit(
         &mut self,
         inv: &ToolInvocation,
         permit: &ApprovalPermit,
         now_epoch_secs: u64,
     ) -> Result<(), String> {
+        if self.guardrail == GuardrailMode::Disabled {
+            return Ok(());
+        }
         if !self.registered_tools.contains(&inv.tool_name) {
             return Err("unregistered tool denied".to_string());
         }
@@ -121,6 +179,7 @@ mod tests {
     #[test]
     fn test_fail_closed_tool_gate_and_single_use_permit_replay_rejection() {
         let mut gate = OpenToolGate::new();
+        assert_eq!(gate.guardrail_mode(), GuardrailMode::Enabled);
         gate.register_tool("fs_write");
 
         let inv = ToolInvocation {
@@ -139,16 +198,31 @@ mod tests {
             approver: "operator".into(),
             expires_epoch_secs: 2000,
         };
-        // First use succeeds
         assert!(gate.authorize_with_permit(&inv, &permit, 1500).is_ok());
-        // Replay fails closed
         assert!(gate.authorize_with_permit(&inv, &permit, 1501).is_err());
 
-        // Unregistered tool denied
         let rogue = ToolInvocation {
             tool_name: "raw_shell".into(),
-            ..inv
+            ..inv.clone()
         };
         assert_eq!(gate.evaluate(&rogue), PolicyDecision::Deny);
+
+        // Toggle Guardrail OFF (e.g. external harness handles its own policy)
+        gate.set_guardrail(GuardrailMode::Disabled);
+        assert_eq!(gate.evaluate(&rogue), PolicyDecision::Allow);
+        assert!(gate.authorize_with_permit(&inv, &permit, 9999).is_ok());
+
+        // Toggle Guardrail back ON -> fail-closed immediately restored
+        gate.set_guardrail(GuardrailMode::Enabled);
+        assert_eq!(gate.evaluate(&rogue), PolicyDecision::Deny);
+    }
+
+    #[test]
+    fn test_guardrail_mode_parser() {
+        assert_eq!(GuardrailMode::parse("off"), GuardrailMode::Disabled);
+        assert_eq!(GuardrailMode::parse("false"), GuardrailMode::Disabled);
+        assert_eq!(GuardrailMode::parse("0"), GuardrailMode::Disabled);
+        assert_eq!(GuardrailMode::parse("on"), GuardrailMode::Enabled);
+        assert_eq!(GuardrailMode::parse("anything"), GuardrailMode::Enabled);
     }
 }
