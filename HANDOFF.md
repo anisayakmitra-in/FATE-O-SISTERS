@@ -44,9 +44,12 @@ cargo run --release --locked -- prepare-data --chunk 1 --max-rows 5000 --out dat
 bash scripts/setup_colab_pro_moira.sh
 bash scripts/run_chunk_colab_pro.sh --chunk 1 --scale 3b-chunk --steps 500 --seq-len 512 --grad-accum 4 --preset pro-a100 --drive-dir /content/drive/MyDrive/MOIRA_21B_BF16
 bash scripts/run_chunk_colab_pro.sh --merge --scale 3b-chunk --drive-dir /content/drive/MyDrive/MOIRA_21B_BF16
+# Train pure-Rust Byte-Level BPE tokenizer (3-4x token compression) and evaluate any BF16 shard
+cargo run --manifest-path moira-candle/Cargo.toml --release -- --scale 3b-chunk --train-bpe data/chunk_1.jsonl --save-bpe moira_21b_hf/tokenizer.json
+cargo run --manifest-path moira-candle/Cargo.toml --release -- --chunk 1 --scale 3b-chunk --tokenizer moira_21b_hf/tokenizer.json --resume-shard moira_21b_hf/model-00001-of-00007.safetensors --eval-only data/chunk_1.jsonl
 ```
 
 ## 4. Next Recommended Steps
-1. Run a 10–15 minute smoke test on Colab Pro (`notebooks/train_moira_7x3b_colab_pro.ipynb`) with `--scale dev` to verify CUDA throughput & Drive backup.
-2. When ready for fast full training, rent a `1× H100 (80 GB)` (or `8× H100` for large-token pretraining) and run Chunks 1→7 + optional `--bcd-sweep`.
-3. Optional code enhancements: plug in a real BPE vocabulary file (`tokenizers` crate) for `vocab_size = 32000` in `moira-candle/`, and add automated `gsm8k` / `humaneval` scoring after each shard export.
+1. Run a 10–15 minute smoke test on Colab Pro (`notebooks/train_moira_7x3b_colab_pro.ipynb`) with `--scale dev` to verify CUDA throughput, BPE tokenization, and Drive backup.
+2. Train Chunks 1→7 over time on Colab Pro / free compute (or fast on a rented `1× H100`) using `--resume-shard` and `--tokenizer moira_21b_hf/tokenizer.json`.
+3. After each chunk, run `--eval-only` to record exact perplexity, token accuracy, and decision accuracy before pushing shards to Hugging Face Hub.
