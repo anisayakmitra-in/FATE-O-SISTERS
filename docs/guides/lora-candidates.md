@@ -1,3 +1,5 @@
+> **Historical Note:** This guide documents the archived Python prototype removed during the 100% Pure Rust migration. For the current Rust/Candle stack, see [`README.md`](../../README.md) and [`HANDOFF.md`](../../HANDOFF.md).
+
 # MOIRA LoRA candidates
 
 `LoraCandidateBackend` is the first concrete trainer behind the permit-gated

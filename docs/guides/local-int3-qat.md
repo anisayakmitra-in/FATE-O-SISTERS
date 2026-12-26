@@ -1,3 +1,5 @@
+> **Historical Note:** This guide documents the archived Python prototype removed during the 100% Pure Rust migration. For the current Rust/Candle stack, see [`README.md`](../../README.md) and [`HANDOFF.md`](../../HANDOFF.md).
+
 # Superseded local QAT guide
 
 MOIRA no longer uses the experimental INT3/INT6/INT9 precision ladder. The

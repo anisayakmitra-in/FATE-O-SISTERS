@@ -1,3 +1,5 @@
+> **Historical Note:** This guide documents the archived Python prototype removed during the 100% Pure Rust migration. For the current Rust/Candle stack, see [`README.md`](../../README.md) and [`HANDOFF.md`](../../HANDOFF.md).
+
 # Running MOIRA with Ollama
 
 This path runs MOIRA's native agent loop against weights served by a local

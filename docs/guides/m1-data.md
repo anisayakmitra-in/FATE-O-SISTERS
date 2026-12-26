@@ -1,3 +1,5 @@
+> **Historical Note:** This guide documents the archived Python prototype removed during the 100% Pure Rust migration. For the current Rust/Candle stack, see [`README.md`](../../README.md) and [`HANDOFF.md`](../../HANDOFF.md).
+
 # MOIRA M1 data and capability workflow
 
 This milestone adds a manifest-first data layer and a 33,032,562-parameter M1
@@ -6,7 +8,7 @@ Face, or claim that M1 training is complete.
 
 ## Check the catalog
 
-The catalog is [research/configs/m1-sources.toml](../../research/configs/m1-sources.toml).
+The catalog is [research/configs/m1-sources.toml](../../configs/m1-sources.toml).
 It records the source URI, revision, license, intended modality, split, and the
 last Dataset Viewer size check. Dataset files and model weights stay in a
 caller-owned cache or workspace.
