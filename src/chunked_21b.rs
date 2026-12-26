@@ -1,7 +1,7 @@
 // Copyright (C) 2026 ANISAYAK MITRA
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// MOIRA v2 — Hybrid 7 × 3B -> 21B Pure 16-Bit (BF16) Chunked Training & Lossless Merge Engine
+// MOIRA — Hybrid 7 × 3B -> 21B Pure 16-Bit (BF16) Chunked Training & Lossless Merge Engine
 //
 // Solves the single-GPU Colab VRAM bottleneck (where simultaneous 21B dense training needs
 // 126–336 GB VRAM) by decomposing 21B into 7 sequential/parallel 3B BF16 chunks (peak GPU

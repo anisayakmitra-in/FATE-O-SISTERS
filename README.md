@@ -481,6 +481,8 @@ python -m pytest research/tests -p no:cacheprovider
 | `research/configs/m1-sources.toml` | M1 dataset, model, and evaluation source catalog |
 | `docs/superpowers/specs/2026-12-24-moira-candle-design.md` | Current unified MOIRA Candle design spec and formal proofs |
 | `docs/guides/colab-max-params.md` | Google Colab VRAM ceilings (T4/L4/A100) and `7 × 3B → 21B` pure `BF16` protocol |
+| `docs/guides/7x3b-training-curriculum.md` | Individual role, Mode B training recipe, and dataset mapping for all 7 × 3B chunks |
+| `research/configs/chunks-7x3b.toml` | Machine-readable `7 × 3B → 21B` chunk-to-dataset manifest (Colab Pro L4/A100 presets) |
 | `docs/architecture/moira-lifelong-v1.md` | Baseline lifelong-cognition architecture and milestone contracts |
 | `docs/architecture/moira-v0.md` | Superseded v0 design marker |
 | `docs/guides/kaggle-m0.md` | Cell-by-cell Kaggle workflow and artifact rules |

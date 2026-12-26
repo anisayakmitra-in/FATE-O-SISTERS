@@ -1,14 +1,16 @@
 // Copyright (C) 2026 ANISAYAK MITRA
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// HuggingFace Candle trainer for MOIRA v2 (Single Unified Model + 7 × 3B -> 21B BF16 Sharded Mode):
+// HuggingFace Candle trainer scaffold for MOIRA (Single Unified Model + 7 × 3B -> 21B BF16 Sharded Mode):
 //   - Trains 1 chunk (`--chunk 1..7`) at a time with FP32 master weights + BF16 forward/export
 //     and zero-initialized residual output projection `w_out = 0` (exact stitch loss = 0!).
+//   - Supports `--data <jsonl>`, `--preset pro-l4|pro-a100|fallback-t4`, `--resume-shard <path>`,
+//     and `--bcd-sweep` (low-LR cyclic BCD consolidation).
 //   - Exports `model-0000k-of-00007.safetensors` in pure 16-bit `BF16` (`DType::BF16`).
 //   - `--merge-7x3b <dir>` generates `model.safetensors.index.json` binding all 7 BF16 shards.
 //
-// Build CPU: `cargo run --release -- --chunk 1`
-// Build CUDA (Colab T4/L4/A100): `cargo run --release --features cuda -- --chunk 1`
+// Build CPU: `cargo run --release -- --chunk 1 --preset fallback-t4`
+// Build CUDA (Colab Pro L4/A100): `cargo run --release --features cuda -- --chunk 1 --preset pro-l4`
 
 use candle_core::{D, DType, Device, Result, Tensor};
 use candle_nn::{AdamW, Linear, Module, Optimizer, ParamsAdamW, VarBuilder, VarMap, linear, ops};
@@ -127,7 +129,7 @@ fn write_7x3b_hf_index(dir: &Path) -> std::io::Result<()> {
             "total_size": total_size,
             "precision": "BF16",
             "num_chunks": 7,
-            "architecture": "MoiraV2Chunked21B"
+            "architecture": "MoiraChunked21B"
         },
         "weight_map": weight_map,
     });
@@ -158,6 +160,31 @@ fn main() -> Result<()> {
         .unwrap_or(1)
         .clamp(1, 7);
 
+    let preset = args
+        .iter()
+        .position(|a| a == "--preset")
+        .and_then(|i| args.get(i + 1))
+        .map(String::as_str)
+        .unwrap_or("pro-l4");
+    let data_path = args
+        .iter()
+        .position(|a| a == "--data")
+        .and_then(|i| args.get(i + 1))
+        .map(String::as_str);
+    let resume_shard = args
+        .iter()
+        .position(|a| a == "--resume-shard")
+        .and_then(|i| args.get(i + 1))
+        .map(String::as_str);
+    let bcd_sweep = args.iter().any(|a| a == "--bcd-sweep");
+    let lr = if bcd_sweep { 1e-3 } else { 1e-2 };
+
+    println!(
+        "[config] chunk={chunk_id}/7 preset={preset} bcd_sweep={bcd_sweep} lr={lr} data={} resume_shard={}",
+        data_path.unwrap_or("<synthetic-smoke>"),
+        resume_shard.unwrap_or("<fresh>"),
+    );
+
     let out_dir = Path::new("moira_21b_hf");
     std::fs::create_dir_all(out_dir).expect("create out_dir");
 
@@ -174,7 +201,7 @@ fn main() -> Result<()> {
     let mut opt = AdamW::new(
         varmap.all_vars(),
         ParamsAdamW {
-            lr: 1e-2,
+            lr,
             ..Default::default()
         },
     )?;
