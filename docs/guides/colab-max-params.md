@@ -1,6 +1,6 @@
 # Highest Parameter Scale Possible on Google Colab (Exact VRAM Math & 7 × 3B → 21B BF16 Protocol)
 
-Single-model target: **MOIRA** (one unified Hybrid Attention + MLA + RWKV-7 + Engram + Dual-Head Text/Decision model, trained with HuggingFace `candle`).
+Single-model target: **MOIRA** (one unified Hybrid Attention + MLA + Delta Memory + Hashed N-gram Lookup + Dual-Head Text/Decision model, trained with HuggingFace `candle`).
 
 ## 1. Simultaneous Single-Pass Static Memory Formulas (for $P$ Billion Parameters)
 

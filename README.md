@@ -1,16 +1,16 @@
 # MOIRA
 
 **One single open-weight model** — no split zoos or extra bloat. MOIRA unifies:
-- **Hybrid Attention Core:** `ThreadLocalAttention` (RoPE local window) + `KnotLandmarkAttention` (global landmarks) + **DeepSeek-V3 MLA** ($r_{\text{KV}} < 1$ compressed KV cache) + `RWKV-7` vector-decay delta memory (`Titans` surprise gate) + `Engram` $O(1)$ hashed N-gram lookup + `Aux-Loss-Free MoE`.
+- **Hybrid Attention Core:** `ThreadLocalAttention` (RoPE local window) + `KnotLandmarkAttention` (global landmarks) + **Multi-Head Latent Attention (MLA)** ($r_{\text{KV}} < 1$ compressed KV cache) + vector-decay delta memory (with surprise-gated state updates) + $O(1)$ hashed suffix N-gram lookup + `Aux-Loss-Free MoE`.
 - **Dual Output Heads (Shared Backbone):** Autoregressive **Text/Code LM Head** + multiplier-free **Decision/Policy Head (`Min-Max-Plus PNN\x02` + SHA-256 trailer)** for `AGENT-PANDORA` and any open-source harness.
-- **Multimodal & Adaptive Thinking:** Adaptive-FPS Image/Video/Audio encoder (`src/multimodal.rs`) + `Mythos`-style always-on adaptive thinking budget + `Voyager` high-res moment re-inspection.
+- **Multimodal & Adaptive Thinking:** Adaptive-FPS Image/Video/Audio encoder (`src/multimodal.rs`) + always-on adaptive thinking budget + budget-bounded high-res moment re-inspection.
 - **Training Stack:** HuggingFace **`candle`** (`moira-candle/`, CPU & Colab CUDA scaffold) alongside the existing `research/` Python reference and `7 × 3B → 21B` pure `BF16` chunked protocol (`src/chunked_21b.rs`).
 
 > **Colab Highest Possible Scale (Single GPU):** See [`docs/guides/colab-max-params.md`](docs/guides/colab-max-params.md) for exact VRAM math.
 > - **Free T4 (15 GB):** ~**0.7B** full AdamW / ~**1.8B** BF16+8-bit from scratch / ~**14B–20B** QLoRA / **3B active chunk (12 GB GPU w/ CPU-offloaded moments)**.
 > - **L4 (22.5 GB):** ~**1B** full AdamW / ~**3B** 8-bit from scratch / ~**27B** QLoRA / **3B active chunk (18 GB GPU w/ 8-bit AdamW)**.
 > - **A100-40GB:** ~**2B** full AdamW / ~**5B** 8-bit from scratch / ~**32B–40B** QLoRA.
-> - **A100-80GB:** ~**4B** full AdamW / ~**10B** 8-bit from scratch / ~**70B+** QLoRA (or **27B total / 1–3B active** sparse MoE + host-RAM `Engram`).
+> - **A100-80GB:** ~**4B** full AdamW / ~**10B** 8-bit from scratch / ~**70B+** QLoRA (or **27B total / 1–3B active** sparse MoE + host-RAM hashed N-gram table).
 
 The repository does not contain a released trained checkpoint or a trained 21B/27B model. Each published claim must report exact `total_params`, `active_params`, precision, hardware, dataset, and measured evaluator scores.
 
@@ -493,14 +493,14 @@ python -m pytest research/tests -p no:cacheprovider
 | `docs/guides/lora-candidates.md` | LoRA dataset, training, artifact, and evaluation contract |
 | `kaggle/` | Private Kaggle M2 FP32 train-save-resume script |
 | `src/main.rs` and `Cargo.toml` | Unified 100% Rust CLI (`infer`, `generate [prompt]`, `train [--push-hf]`, `plan-21b [--export-demo <dir>]`, `colab-agent`, `colab-ctl`, `push-hf`) |
-| `src/moira_v2.rs` | DeepSeek-V3 `MultiHeadLatentAttention` (MLA), `AuxLossFreeMoeRouter`, and dual-head Text + Decision (`MinMaxPlusDense`) module |
-| `src/multimodal.rs` | Adaptive-FPS Image/Video/Audio encoder, `Mythos` adaptive thinking controller, and `Voyager` moment re-inspection planner |
+| `src/moira_v2.rs` | `MultiHeadLatentAttention` (compressed KV cache MLA), `AuxLossFreeMoeRouter`, and dual-head Text + Decision (`MinMaxPlusDense`) module |
+| `src/multimodal.rs` | Adaptive-FPS Image/Video/Audio encoder, adaptive thinking controller, and high-res moment re-inspection planner |
 | `src/chunked_21b.rs` | Pure 16-bit `BF16` RNE conversion, `7 × 3B → 21B` VRAM plan, `0x0000` zero-loss residual stitch, cyclic BCD, TIES merge, and 7-shard `.safetensors` exporter |
-| `src/decision.rs` | 100% Rust `MoiraDecisionModel` (3-6-9 Clotho/Lachesis/Atropos), negation-aware `v2` feature encoder, trainer & native `.safetensors` writer |
-| `src/pnn.rs` | 100% Rust `TropicalPolicyStudent`, `MinMaxPlusDense` (`PNN\x02` + SHA-256 trailer), and `TernaryBitLinear` (`BitNet b1.58`) |
-| `src/tsk.rs`, `src/generator.rs` | `Rwkv7DeltaCell` + `Titans` surprise gate, `EngramNgramTable` $O(1)$ lookup, and tri-timescale generator |
+| `src/decision.rs` | 100% Rust `MoiraDecisionModel` (3-6-9 Clotho/Lachesis/Atropos), negation-aware feature encoder, trainer & native `.safetensors` writer |
+| `src/pnn.rs` | 100% Rust `TropicalPolicyStudent`, `MinMaxPlusDense` (`PNN\x02` + SHA-256 trailer), and `TernaryBitLinear` (`{-1, 0, +1}` linear weights) |
+| `src/tsk.rs`, `src/generator.rs` | Vector-decay delta cell (`Rwkv7DeltaCell`) + surprise gate, hashed N-gram lookup (`EngramNgramTable`), and tri-timescale generator |
 | `src/colab.rs` | 100% Rust Antigravity ↔ Google Colab Remote Control Bridge (`colab-agent`, `colab-ctl`) & HF NDJSON Commit client |
-| `src/engine.rs`, `src/memory.rs`, `src/data_sifter.rs` | Native Rust 3-6-9 engine (multiplicative phase PE, Huginn recurrence, KL early exit), `MWAL` CRC-32 memory supervisor, and token sifter |
+| `src/engine.rs`, `src/memory.rs`, `src/data_sifter.rs` | Native Rust 3-6-9 engine (multiplicative phase PE, damped input-reinjected recurrence, KL early exit), `MWAL` CRC-32 memory supervisor, and token sifter |
 | `moira-candle/` | HuggingFace `candle` (`cpu` / `--features cuda`) trainer **scaffold** with `--chunk 1..7` BF16 shard export and `--merge-7x3b <dir>` |
 
 ## 100% Rust Engine, Trainer & Colab Remote Control (`moira v0.2.0`)

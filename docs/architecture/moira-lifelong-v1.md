@@ -522,7 +522,7 @@ Evolutionary and agent-learning methods remain inside this candidate boundary:
 - Reflexion emits typed failure-analysis records.
 - GEPA and DSPy may optimize prompts, curricula, and routing candidates.
 - bounded Darwinian search may select candidate populations.
-- Voyager-style accumulation may propose governed skill packages.
+- Open-ended skill accumulation may propose governed skill packages.
 - LATS may run as an optional inference strategy under a search budget.
 - DSR may create inactive architecture or code candidates.
 - ReAct may structure an interaction loop.
