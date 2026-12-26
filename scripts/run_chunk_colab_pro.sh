@@ -18,6 +18,7 @@ STEPS=""
 BATCH_SIZE=""
 SEQ_LEN=""
 GRAD_ACCUM=""
+TOKENIZER_PATH=""
 DATA_PATH=""
 DRIVE_DIR=""
 BCD_SWEEP=0
@@ -28,7 +29,7 @@ USE_CUDA=1
 usage() {
   cat <<EOF
 Usage:
-  bash scripts/run_chunk_colab_pro.sh --chunk <1..7> [--scale smoke|dev|3b-chunk] [--steps <N>] [--batch-size <N>] [--seq-len <N>] [--grad-accum <N>] [--preset pro-l4|pro-a100|fallback-t4] [--data <jsonl>] [--bcd-sweep] [--drive-dir <path>] [--cpu] [--dry-run]
+  bash scripts/run_chunk_colab_pro.sh --chunk <1..7> [--scale smoke|dev|3b-chunk] [--steps <N>] [--batch-size <N>] [--seq-len <N>] [--grad-accum <N>] [--tokenizer <json>] [--preset pro-l4|pro-a100|fallback-t4] [--data <jsonl>] [--bcd-sweep] [--drive-dir <path>] [--cpu] [--dry-run]
   bash scripts/run_chunk_colab_pro.sh --merge [--scale smoke|dev|3b-chunk] [--drive-dir <path>] [--dry-run]
 EOF
 }
@@ -41,6 +42,7 @@ while [[ $# -gt 0 ]]; do
     --batch-size) BATCH_SIZE="${2:-}"; shift 2 ;;
     --seq-len) SEQ_LEN="${2:-}"; shift 2 ;;
     --grad-accum) GRAD_ACCUM="${2:-}"; shift 2 ;;
+    --tokenizer) TOKENIZER_PATH="${2:-}"; shift 2 ;;
     --preset) PRESET="${2:-}"; shift 2 ;;
     --data) DATA_PATH="${2:-}"; shift 2 ;;
     --drive-dir) DRIVE_DIR="${2:-}"; shift 2 ;;
@@ -98,6 +100,7 @@ esac
 SHARD_NAME="$(printf "model-%05d-of-00007.safetensors" "$CHUNK")"
 SHARD_PATH="${OUT_DIR}/${SHARD_NAME}"
 STATE_PATH="${OUT_DIR}/chunk_${CHUNK}.state.json"
+DEFAULT_TOK="${OUT_DIR}/tokenizer.json"
 CMD=(cargo run --release "${FEATURES_ARGS[@]}" -- --chunk "$CHUNK" --scale "$SCALE" --preset "$PRESET")
 
 if [[ -n "$STEPS" ]]; then
@@ -111,6 +114,12 @@ if [[ -n "$SEQ_LEN" ]]; then
 fi
 if [[ -n "$GRAD_ACCUM" ]]; then
   CMD+=(--grad-accum "$GRAD_ACCUM")
+fi
+if [[ -z "$TOKENIZER_PATH" && -f "$DEFAULT_TOK" ]]; then
+  TOKENIZER_PATH="$DEFAULT_TOK"
+fi
+if [[ -n "$TOKENIZER_PATH" ]]; then
+  CMD+=(--tokenizer "$TOKENIZER_PATH")
 fi
 if [[ -z "$DATA_PATH" && -f "${REPO_ROOT}/data/chunk_${CHUNK}.jsonl" ]]; then
   DATA_PATH="${REPO_ROOT}/data/chunk_${CHUNK}.jsonl"
@@ -143,6 +152,9 @@ if [[ -f "$SHARD_PATH" ]]; then
     cp -f "$SHARD_PATH" "${SHARD_PATH}.sha256" "$DRIVE_DIR/"
     if [[ -f "$STATE_PATH" ]]; then
       cp -f "$STATE_PATH" "$DRIVE_DIR/"
+    fi
+    if [[ -f "$DEFAULT_TOK" ]]; then
+      cp -f "$DEFAULT_TOK" "$DRIVE_DIR/"
     fi
     echo "[OK] Backed up ${SHARD_NAME} + SHA-256 + state to ${DRIVE_DIR}"
   fi

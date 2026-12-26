@@ -12,6 +12,9 @@
 
 #![forbid(unsafe_code)]
 
+mod bpe;
+
+use bpe::MoiraBpeTokenizer;
 use candle_core::{DType, Device, Result, Tensor};
 use candle_nn::{
     AdamW, Embedding, Linear, Module, Optimizer, ParamsAdamW, RmsNorm, VarBuilder, VarMap,
@@ -403,11 +406,15 @@ fn extract_record_text(rec: &JsonlRecord) -> String {
     format!("{left}\n{right}").trim().to_string()
 }
 
-/// Deterministic byte-to-token sequence encoder producing fixed-length `(input_ids, target_ids)`.
-fn tokenize_to_sequence(text: &str, seq_len: usize, vocab_size: usize) -> (Vec<u32>, Vec<u32>) {
-    let bytes = text.as_bytes();
+/// Deterministic Byte-Level BPE sequence encoder producing fixed-length `(input_ids, target_ids)`.
+fn tokenize_to_sequence(
+    text: &str,
+    tok: &MoiraBpeTokenizer,
+    seq_len: usize,
+    vocab_size: usize,
+) -> (Vec<u32>, Vec<u32>) {
     let v = vocab_size.max(2) as u32;
-    let mut ids: Vec<u32> = bytes.iter().map(|&b| (b as u32) % v).collect();
+    let mut ids: Vec<u32> = tok.encode(text).into_iter().map(|id| id % v).collect();
     if ids.len() < seq_len + 1 {
         ids.resize(seq_len + 1, 0);
     }
@@ -416,8 +423,27 @@ fn tokenize_to_sequence(text: &str, seq_len: usize, vocab_size: usize) -> (Vec<u
     (input_ids, target_ids)
 }
 
+fn load_jsonl_texts(path: &Path) -> std::io::Result<Vec<String>> {
+    let raw = std::fs::read_to_string(path)?;
+    let mut texts = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let rec: JsonlRecord = serde_json::from_str(trimmed)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let text = extract_record_text(&rec);
+        if text.len() >= 2 {
+            texts.push(text);
+        }
+    }
+    Ok(texts)
+}
+
 fn load_jsonl_sequences(
     path: &Path,
+    tok: &MoiraBpeTokenizer,
     seq_len: usize,
     vocab_size: usize,
     n_decisions: usize,
@@ -435,7 +461,7 @@ fn load_jsonl_sequences(
         if text.len() < 2 {
             continue;
         }
-        let (input_ids, target_ids) = tokenize_to_sequence(&text, seq_len, vocab_size);
+        let (input_ids, target_ids) = tokenize_to_sequence(&text, tok, seq_len, vocab_size);
         let target_dec = rec
             .decision_label
             .unwrap_or(0)
@@ -489,26 +515,112 @@ fn compute_dual_loss(
     Ok((total, lm_loss, dec_loss))
 }
 
-fn evaluate_holdout(
+#[derive(Clone, Debug, serde::Serialize)]
+struct EvalReport {
+    chunk_id: usize,
+    scale: String,
+    samples_evaluated: usize,
+    lm_loss: f32,
+    perplexity: f32,
+    dec_loss: f32,
+    total_loss: f32,
+    token_accuracy: f32,
+    decision_accuracy: f32,
+    weights_updated: bool,
+}
+
+fn evaluate_detailed(
     model: &MoiraCandleDualHead,
+    cfg: &MoiraCandleConfig,
     eval_samples: &[SequenceSample],
     batch_size: usize,
     seq_len: usize,
-    vocab_size: usize,
     device: &Device,
-) -> Result<f32> {
+) -> Result<EvalReport> {
     if eval_samples.is_empty() {
-        return Ok(f32::NAN);
+        return Ok(EvalReport {
+            chunk_id: cfg.chunk_id,
+            scale: cfg.scale.clone(),
+            samples_evaluated: 0,
+            lm_loss: f32::NAN,
+            perplexity: f32::NAN,
+            dec_loss: f32::NAN,
+            total_loss: f32::NAN,
+            token_accuracy: 0.0,
+            decision_accuracy: 0.0,
+            weights_updated: false,
+        });
     }
-    let eval_batches = (eval_samples.len() / batch_size).clamp(1, 8);
-    let mut sum = 0.0f32;
+    let eval_batches = (eval_samples.len() / batch_size).clamp(1, 16);
+    let mut lm_sum = 0.0f32;
+    let mut dec_sum = 0.0f32;
+    let mut tok_correct = 0usize;
+    let mut tok_total = 0usize;
+    let mut dec_correct = 0usize;
+    let mut dec_total = 0usize;
+
     for i in 0..eval_batches {
         let (x, y, d) =
             build_sequence_batch(eval_samples, i * batch_size, batch_size, seq_len, device)?;
-        let (total, _, _) = compute_dual_loss(model, &x, &y, &d, vocab_size)?;
-        sum += total.to_scalar::<f32>()?;
+        let (lm_logits, dec_logits) = model.forward(&x)?;
+        let (b, t, _) = lm_logits.dims3()?;
+        let flat_logits = lm_logits.reshape((b * t, cfg.vocab_size))?;
+        let flat_targets = y.reshape(b * t)?;
+        lm_sum +=
+            candle_nn::loss::cross_entropy(&flat_logits, &flat_targets)?.to_scalar::<f32>()?;
+        dec_sum += candle_nn::loss::cross_entropy(&dec_logits, &d)?.to_scalar::<f32>()?;
+
+        let pred_tok = flat_logits.argmax(1)?.to_vec1::<u32>()?;
+        let gold_tok = flat_targets.to_vec1::<u32>()?;
+        for (p, g) in pred_tok.iter().zip(gold_tok.iter()) {
+            if p == g {
+                tok_correct += 1;
+            }
+            tok_total += 1;
+        }
+        let pred_dec = dec_logits.argmax(1)?.to_vec1::<u32>()?;
+        let gold_dec = d.to_vec1::<u32>()?;
+        for (p, g) in pred_dec.iter().zip(gold_dec.iter()) {
+            if p == g {
+                dec_correct += 1;
+            }
+            dec_total += 1;
+        }
     }
-    Ok(sum / eval_batches as f32)
+
+    let lm_loss = lm_sum / eval_batches as f32;
+    let dec_loss = dec_sum / eval_batches as f32;
+    Ok(EvalReport {
+        chunk_id: cfg.chunk_id,
+        scale: cfg.scale.clone(),
+        samples_evaluated: eval_batches * batch_size,
+        lm_loss,
+        perplexity: lm_loss.min(20.0).exp(),
+        dec_loss,
+        total_loss: lm_loss + dec_loss,
+        token_accuracy: if tok_total > 0 {
+            tok_correct as f32 / tok_total as f32
+        } else {
+            0.0
+        },
+        decision_accuracy: if dec_total > 0 {
+            dec_correct as f32 / dec_total as f32
+        } else {
+            0.0
+        },
+        weights_updated: false,
+    })
+}
+
+fn evaluate_holdout(
+    model: &MoiraCandleDualHead,
+    cfg: &MoiraCandleConfig,
+    eval_samples: &[SequenceSample],
+    batch_size: usize,
+    seq_len: usize,
+    device: &Device,
+) -> Result<f32> {
+    Ok(evaluate_detailed(model, cfg, eval_samples, batch_size, seq_len, device)?.total_loss)
 }
 
 fn main() -> Result<()> {
@@ -553,6 +665,38 @@ fn main() -> Result<()> {
             .unwrap_or("moira_21b_hf");
         write_7x3b_hf_index(Path::new(dir), &cfg).expect("write HF sharded index");
         println!("[OK] Merged 7 BF16 shards into {dir}/model.safetensors.index.json");
+        return Ok(());
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--train-bpe") {
+        let corpus_path = args
+            .get(pos + 1)
+            .map(String::as_str)
+            .unwrap_or("data/chunk_1.jsonl");
+        let target_vocab: usize = args
+            .iter()
+            .position(|a| a == "--vocab-size")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(cfg.vocab_size);
+        let save_path = args
+            .iter()
+            .position(|a| a == "--save-bpe")
+            .and_then(|i| args.get(i + 1))
+            .map(String::as_str)
+            .unwrap_or("moira_21b_hf/tokenizer.json");
+        let texts = load_jsonl_texts(Path::new(corpus_path))
+            .map_err(|e| candle_core::Error::Msg(format!("load BPE corpus {corpus_path}: {e}")))?;
+        let tok = MoiraBpeTokenizer::train_from_texts(&texts, target_vocab);
+        tok.save(Path::new(save_path))
+            .map_err(|e| candle_core::Error::Msg(format!("save BPE {save_path}: {e}")))?;
+        println!(
+            "[OK] Trained pure-Rust Byte-Level BPE tokenizer (vocab_size={}, merges={}) from {} texts -> {}",
+            tok.vocab_size,
+            tok.merges.len(),
+            texts.len(),
+            save_path
+        );
         return Ok(());
     }
 
@@ -675,11 +819,59 @@ fn main() -> Result<()> {
         }
     }
 
+    let tokenizer_path = args
+        .iter()
+        .position(|a| a == "--tokenizer")
+        .and_then(|i| args.get(i + 1))
+        .map(String::as_str);
+    let tokenizer = match tokenizer_path {
+        Some(p) if Path::new(p).exists() => {
+            let t = MoiraBpeTokenizer::load(Path::new(p))
+                .map_err(|e| candle_core::Error::Msg(format!("load tokenizer {p}: {e}")))?;
+            println!(
+                "[OK] Loaded pure-Rust BPE tokenizer (vocab_size={}) from {p}",
+                t.vocab_size
+            );
+            t
+        }
+        Some(p) => {
+            println!("[WARN] --tokenizer {p} not found; falling back to byte-level (256).");
+            MoiraBpeTokenizer::byte_only()
+        }
+        None => MoiraBpeTokenizer::byte_only(),
+    };
+
+    if let Some(pos) = args.iter().position(|a| a == "--eval-only") {
+        let eval_path = args
+            .get(pos + 1)
+            .map(String::as_str)
+            .unwrap_or("data/chunk_1.jsonl");
+        let eval_seq = load_jsonl_sequences(
+            Path::new(eval_path),
+            &tokenizer,
+            seq_len,
+            cfg.vocab_size,
+            cfg.n_decisions,
+        )
+        .map_err(|e| candle_core::Error::Msg(format!("load eval JSONL {eval_path}: {e}")))?;
+        let report = evaluate_detailed(&model, &cfg, &eval_seq, batch_size, seq_len, &device)?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).expect("serialize eval report")
+        );
+        return Ok(());
+    }
+
     let (train_samples, eval_samples) = match data_path {
         Some(p) => {
-            let mut loaded =
-                load_jsonl_sequences(Path::new(p), seq_len, cfg.vocab_size, cfg.n_decisions)
-                    .map_err(|e| candle_core::Error::Msg(format!("load JSONL {p}: {e}")))?;
+            let mut loaded = load_jsonl_sequences(
+                Path::new(p),
+                &tokenizer,
+                seq_len,
+                cfg.vocab_size,
+                cfg.n_decisions,
+            )
+            .map_err(|e| candle_core::Error::Msg(format!("load JSONL {p}: {e}")))?;
             let eval_n = if loaded.len() >= 4 {
                 (loaded.len() / 10).max(1)
             } else {
@@ -778,14 +970,8 @@ fn main() -> Result<()> {
     ckpt_state.step = total_target_steps;
 
     if !eval_samples.is_empty() {
-        let eval_loss = evaluate_holdout(
-            &model,
-            &eval_samples,
-            batch_size,
-            seq_len,
-            cfg.vocab_size,
-            &device,
-        )?;
+        let eval_loss =
+            evaluate_holdout(&model, &cfg, &eval_samples, batch_size, seq_len, &device)?;
         let improved = ckpt_state
             .best_eval_loss
             .is_none_or(|best| eval_loss < best);
@@ -844,7 +1030,8 @@ mod tests {
 
     #[test]
     fn test_sequence_tokenization_and_checkpoint_state_roundtrip() {
-        let (inp, tgt) = tokenize_to_sequence("fn main() {}", 16, 256);
+        let tok = MoiraBpeTokenizer::byte_only();
+        let (inp, tgt) = tokenize_to_sequence("fn main() {}", &tok, 16, 256);
         assert_eq!(inp.len(), 16);
         assert_eq!(tgt.len(), 16);
         assert_eq!(inp[1], tgt[0]);
