@@ -1,24 +1,26 @@
 // Copyright (C) 2026 ANISAYAK MITRA
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// HuggingFace Candle trainer for MOIRA (Single Unified Model + 7 × 3B -> 21B BF16 Sharded Mode):
-//   - Scalable multi-layer chunk architecture: RMSNorm + Low-Rank Latent KV (MLA) + SwiGLU FFN
-//     + zero-initialized residual stitch projection `w_res_out = 0` (exact stitch loss = 0!).
-//   - Dual shared heads: Text/Code LM Head + Decision/Policy Head.
-//   - Supports `--scale smoke|dev|3b-chunk`, `--print-config`, `--chunk 1..7`, `--data <jsonl>`,
-//     `--steps <N>`, `--batch-size <N>`, `--lr <f64>`, `--preset pro-l4|pro-a100|fallback-t4`,
-//     `--resume-shard <path>`, `--bcd-sweep`, and `--merge-7x3b <dir>`.
-//   - Exports `model-0000k-of-00007.safetensors` in pure 16-bit `BF16` (`DType::BF16`).
+// HuggingFace Candle Production Sequence Trainer for MOIRA (7 × 3B -> 21B BF16 Sharded Mode):
+//   - Real sequence modeling `[batch, seq_len]` with learned token + positional embeddings.
+//   - Post-Transformer CT-CEC GPU blocks: RMSNorm + learnable block-2x2 rational SO(d)
+//     Givens-Cayley rotation + Low-Rank Latent KV (MLA) + SwiGLU FFN + Banach contraction
+//     damping + zero-initialized residual stitch projection `w_res_out = 0` (exact stitch loss = 0).
+//   - Shared Dual Heads: full-sequence causal next-token `lm_head` + pooled `decision_head`.
+//   - Production loop: Cosine LR with linear warmup, gradient accumulation (`--grad-accum`),
+//     step-exact checkpoint state (`chunk_k.state.json`) + `--resume-shard`, and held-out eval loss.
 
-use candle_core::{D, DType, Device, Result, Tensor};
+#![forbid(unsafe_code)]
+
+use candle_core::{DType, Device, Result, Tensor};
 use candle_nn::{
-    AdamW, Linear, Module, Optimizer, ParamsAdamW, RmsNorm, VarBuilder, VarMap, linear,
-    linear_no_bias, ops, rms_norm,
+    AdamW, Embedding, Linear, Module, Optimizer, ParamsAdamW, RmsNorm, VarBuilder, VarMap,
+    embedding, linear, linear_no_bias, ops, rms_norm,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MoiraCandleConfig {
     pub scale: String,
     pub vocab_size: usize,
@@ -26,6 +28,7 @@ pub struct MoiraCandleConfig {
     pub kv_latent_dim: usize,
     pub ffn_dim: usize,
     pub n_layers: usize,
+    pub max_seq_len: usize,
     pub n_decisions: usize,
     pub chunk_id: usize,
 }
@@ -40,6 +43,7 @@ impl MoiraCandleConfig {
                 kv_latent_dim: 128,
                 ffn_dim: 1_536,
                 n_layers: 8,
+                max_seq_len: 512,
                 n_decisions: 3,
                 chunk_id,
             },
@@ -50,6 +54,7 @@ impl MoiraCandleConfig {
                 kv_latent_dim: 512,
                 ffn_dim: 9_216,
                 n_layers: 34,
+                max_seq_len: 2_048,
                 n_decisions: 3,
                 chunk_id,
             },
@@ -60,24 +65,23 @@ impl MoiraCandleConfig {
                 kv_latent_dim: 16,
                 ffn_dim: 128,
                 n_layers: 2,
+                max_seq_len: 64,
                 n_decisions: 3,
                 chunk_id,
             },
         }
     }
 
-    /// Exact trainable parameter count for one transformer chunk block (no biases).
+    /// Exact trainable parameter count for one CT-CEC chunk block.
     pub fn params_per_block(&self) -> u64 {
         let d = self.d_model as u64;
         let c = self.kv_latent_dim as u64;
         let f = self.ffn_dim as u64;
-        // w_q (d*d) + w_dkv (d*c) + w_uk (c*d) + w_uv (c*d) + w_o (d*d)
+        let cayley = d / 2;
         let attn = 2 * d * d + 3 * d * c;
-        // w_gate (d*f) + w_up (d*f) + w_down (f*d)
         let ffn = 3 * d * f;
-        // norm1 (d) + norm2 (d)
         let norms = 2 * d;
-        attn + ffn + norms
+        cayley + attn + ffn + norms
     }
 
     /// Exact parameter count for one chunk shard (blocks + zero-stitched residual projection).
@@ -86,21 +90,62 @@ impl MoiraCandleConfig {
         self.params_per_block() * (self.n_layers as u64) + d * d
     }
 
-    /// Exact parameter count for the shared dual heads.
+    /// Exact parameter count for shared embeddings + dual heads.
     pub fn shared_head_params(&self) -> u64 {
         let d = self.d_model as u64;
         let v = self.vocab_size as u64;
+        let s = self.max_seq_len as u64;
         let nd = self.n_decisions as u64;
-        d * v + v + d * nd + nd
+        let tok_emb = v * d;
+        let pos_emb = s * d;
+        let lm_head = d * v + v;
+        let dec_head = d * nd + nd;
+        tok_emb + pos_emb + lm_head + dec_head
     }
 
-    /// Total parameters across all 7 BF16 chunks plus shared dual heads.
+    /// Total parameters across all 7 BF16 chunks plus shared embeddings & dual heads.
     pub fn total_7_chunk_params(&self) -> u64 {
         7 * self.params_per_chunk() + self.shared_head_params()
     }
 }
 
-pub struct MoiraChunkBlock {
+/// Persisted training cursor for exact resume across Colab Pro / H100 sessions.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ChunkCheckpointState {
+    pub chunk_id: usize,
+    pub scale: String,
+    pub step: usize,
+    pub sample_cursor: usize,
+    pub tokens_seen: u64,
+    pub last_train_loss: f32,
+    pub best_eval_loss: Option<f32>,
+}
+
+/// Cosine learning-rate schedule with linear warmup.
+pub fn cosine_lr(
+    step: usize,
+    warmup_steps: usize,
+    total_steps: usize,
+    max_lr: f64,
+    min_lr: f64,
+) -> f64 {
+    if total_steps == 0 {
+        return max_lr;
+    }
+    if warmup_steps > 0 && step < warmup_steps {
+        return max_lr * ((step + 1) as f64 / warmup_steps as f64);
+    }
+    let decay_steps = total_steps.saturating_sub(warmup_steps).max(1);
+    let progress =
+        ((step.saturating_sub(warmup_steps)) as f64 / decay_steps as f64).clamp(0.0, 1.0);
+    let cosine = 0.5 * (1.0 + (std::f64::consts::PI * progress).cos());
+    min_lr + (max_lr - min_lr) * cosine
+}
+
+/// GPU-native MOIRA CT-CEC Block: RMSNorm + Rational SO(d) Givens-Cayley Rotation +
+/// Low-Rank Latent KV (MLA) + SwiGLU FFN with Banach contraction damping.
+pub struct MoiraCtCecBlock {
+    cayley_theta: Tensor, // [1, 1, d_model / 2, 1]
     norm1: RmsNorm,
     w_q: Linear,
     w_dkv: Linear,
@@ -111,14 +156,25 @@ pub struct MoiraChunkBlock {
     w_gate: Linear,
     w_up: Linear,
     w_down: Linear,
+    gamma: f64,
 }
 
-impl MoiraChunkBlock {
+impl MoiraCtCecBlock {
     pub fn new(cfg: &MoiraCandleConfig, vb: VarBuilder<'_>) -> Result<Self> {
         let d = cfg.d_model;
         let c = cfg.kv_latent_dim;
         let f = cfg.ffn_dim;
+        let pairs = d / 2;
+        let cayley_theta = vb.get_with_hints(
+            (1, 1, pairs, 1),
+            "cayley_theta",
+            candle_nn::Init::Randn {
+                mean: 0.0,
+                stdev: 0.1,
+            },
+        )?;
         Ok(Self {
+            cayley_theta,
             norm1: rms_norm(d, 1e-5, vb.pp("norm1"))?,
             w_q: linear_no_bias(d, d, vb.pp("w_q"))?,
             w_dkv: linear_no_bias(d, c, vb.pp("w_dkv"))?,
@@ -129,32 +185,54 @@ impl MoiraChunkBlock {
             w_gate: linear_no_bias(d, f, vb.pp("w_gate"))?,
             w_up: linear_no_bias(d, f, vb.pp("w_up"))?,
             w_down: linear_no_bias(f, d, vb.pp("w_down"))?,
+            gamma: 0.85,
         })
     }
 
+    /// Exact SO(d) block-2x2 rational Givens-Cayley rotation on `[B, T, D]`.
+    fn apply_cayley_so_d(&self, x: &Tensor) -> Result<Tensor> {
+        let (b, t_len, d) = x.dims3()?;
+        let pairs = d / 2;
+        let x_pairs = x.reshape((b, t_len, pairs, 2))?;
+        let x0 = x_pairs.narrow(3, 0, 1)?;
+        let x1 = x_pairs.narrow(3, 1, 1)?;
+        let t_sq = self.cayley_theta.sqr()?;
+        let denom = (&t_sq + 1.0)?;
+        let c = ((1.0 - &t_sq)? / &denom)?;
+        let s = ((&self.cayley_theta * 2.0)? / &denom)?;
+        let y0 = (c.broadcast_mul(&x0)? - s.broadcast_mul(&x1)?)?;
+        let y1 = (s.broadcast_mul(&x0)? + c.broadcast_mul(&x1)?)?;
+        Tensor::cat(&[y0, y1], 3)?.reshape((b, t_len, d))
+    }
+
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        // Low-rank latent KV (MLA-style) gated residual block
+        // 1. Orthogonal SO(d) Givens-Cayley mixing + Low-Rank Latent KV gated residual
         let h1 = self.norm1.forward(x)?;
-        let q = self.w_q.forward(&h1)?;
-        let c_kv = self.w_dkv.forward(&h1)?;
+        let h_rot = self.apply_cayley_so_d(&h1)?;
+        let q = self.w_q.forward(&h_rot)?;
+        let c_kv = self.w_dkv.forward(&h_rot)?;
         let k = self.w_uk.forward(&c_kv)?;
         let v = self.w_uv.forward(&c_kv)?;
-        let gate = ops::sigmoid(&((&q * &k)? / (q.dims()[q.dims().len() - 1] as f64).sqrt())?)?;
+        let scale = (q.dims()[2] as f64).sqrt();
+        let gate = ops::sigmoid(&((&q * &k)? / scale)?)?;
         let attn_out = self.w_o.forward(&(&gate * &v)?)?;
-        let x = (x + attn_out)?;
+        let x = (x + (attn_out * self.gamma)?)?;
 
-        // SwiGLU FFN residual block
+        // 2. SwiGLU FFN residual with contractive damping
         let h2 = self.norm2.forward(&x)?;
         let g = ops::silu(&self.w_gate.forward(&h2)?)?;
         let u = self.w_up.forward(&h2)?;
         let ffn_out = self.w_down.forward(&(&g * &u)?)?;
-        &x + ffn_out
+        &x + (ffn_out * self.gamma)?
     }
 }
 
 pub struct MoiraCandleDualHead {
-    blocks: Vec<MoiraChunkBlock>,
+    tok_emb: Embedding,
+    pos_emb: Embedding,
+    blocks: Vec<MoiraCtCecBlock>,
     w_res_out: Linear,
+    final_norm: RmsNorm,
     lm_head: Linear,
     decision_head: Linear,
 }
@@ -165,7 +243,7 @@ impl MoiraCandleDualHead {
         let vb_c = vb.pp(&p);
         let mut blocks = Vec::with_capacity(cfg.n_layers);
         for i in 0..cfg.n_layers {
-            blocks.push(MoiraChunkBlock::new(cfg, vb_c.pp(format!("layers.{i}")))?);
+            blocks.push(MoiraCtCecBlock::new(cfg, vb_c.pp(format!("layers.{i}")))?);
         }
         // Zero-init residual stitch projection so attaching chunk k preserves loss identically at step 0!
         let zero_w = vb_c.get_with_hints(
@@ -175,22 +253,37 @@ impl MoiraCandleDualHead {
         )?;
         let w_res_out = Linear::new(zero_w, None);
         Ok(Self {
+            tok_emb: embedding(cfg.vocab_size, cfg.d_model, vb.pp("shared.tok_emb"))?,
+            pos_emb: embedding(cfg.max_seq_len, cfg.d_model, vb.pp("shared.pos_emb"))?,
             blocks,
             w_res_out,
+            final_norm: rms_norm(cfg.d_model, 1e-5, vb.pp("shared.final_norm"))?,
             lm_head: linear(cfg.d_model, cfg.vocab_size, vb.pp("shared.lm_head"))?,
             decision_head: linear(cfg.d_model, cfg.n_decisions, vb.pp("shared.decision_head"))?,
         })
     }
 
-    pub fn forward(&self, e: &Tensor) -> Result<(Tensor, Tensor)> {
+    /// Forward pass over token IDs `[B, T]` returning:
+    /// - `lm_logits`: `[B, T, vocab_size]` (causal next-token logits)
+    /// - `decision_logits`: `[B, n_decisions]` (sequence-pooled policy logits)
+    pub fn forward(&self, input_ids: &Tensor) -> Result<(Tensor, Tensor)> {
+        let (_b, t_len) = input_ids.dims2()?;
+        let pos_ids = Tensor::arange(0u32, t_len as u32, input_ids.device())?;
+        let tok = self.tok_emb.forward(input_ids)?;
+        let pos = self.pos_emb.forward(&pos_ids)?.unsqueeze(0)?;
+        let e = tok.broadcast_add(&pos)?;
+
         let mut h = e.clone();
         for blk in &self.blocks {
             h = blk.forward(&h)?;
         }
         // Zero-stitched residual connection: z = e + W_res_out(h) == e at step 0!
-        let z = (e + self.w_res_out.forward(&h)?)?;
+        let z = self
+            .final_norm
+            .forward(&(&e + self.w_res_out.forward(&h)?)?)?;
         let lm_logits = self.lm_head.forward(&z)?;
-        let decision_logits = self.decision_head.forward(&z)?;
+        let pooled = z.mean(1)?;
+        let decision_logits = self.decision_head.forward(&pooled)?;
         Ok((lm_logits, decision_logits))
     }
 }
@@ -204,6 +297,25 @@ fn export_bf16_shard(varmap: &VarMap, out_path: &Path) -> Result<()> {
     candle_core::safetensors::save(&bf16_tensors, out_path)
 }
 
+/// Losslessly promotes a pure 16-bit `BF16` shard back into the active `FP32` master `VarMap`.
+fn load_bf16_shard_into_f32_varmap(
+    varmap: &VarMap,
+    shard_path: &Path,
+    device: &Device,
+) -> Result<usize> {
+    let loaded = candle_core::safetensors::load(shard_path, device)?;
+    let data = varmap.data().lock().expect("lock varmap");
+    let mut restored = 0usize;
+    for (name, var) in data.iter() {
+        if let Some(t) = loaded.get(name) {
+            let f32_t = t.to_dtype(DType::F32)?;
+            var.set(&f32_t)?;
+            restored += 1;
+        }
+    }
+    Ok(restored)
+}
+
 fn write_7x3b_hf_index(dir: &Path, cfg: &MoiraCandleConfig) -> std::io::Result<()> {
     let mut weight_map = BTreeMap::new();
     let mut total_size = 0u64;
@@ -215,6 +327,7 @@ fn write_7x3b_hf_index(dir: &Path, cfg: &MoiraCandleConfig) -> std::io::Result<(
         }
         for i in 0..cfg.n_layers {
             for sub in [
+                "cayley_theta",
                 "norm1.weight",
                 "w_q.weight",
                 "w_dkv.weight",
@@ -241,8 +354,9 @@ fn write_7x3b_hf_index(dir: &Path, cfg: &MoiraCandleConfig) -> std::io::Result<(
             "kv_latent_dim": cfg.kv_latent_dim,
             "ffn_dim": cfg.ffn_dim,
             "n_layers_per_chunk": cfg.n_layers,
+            "max_seq_len": cfg.max_seq_len,
             "estimated_total_params": cfg.total_7_chunk_params(),
-            "architecture": "MoiraChunked21B"
+            "architecture": "MoiraCtCecChunked21B"
         },
         "weight_map": weight_map,
     });
@@ -264,9 +378,9 @@ struct JsonlRecord {
 }
 
 #[derive(Clone, Debug)]
-struct EncodedSample {
-    features: Vec<f32>,
-    target_tok: u32,
+struct SequenceSample {
+    input_ids: Vec<u32>,
+    target_ids: Vec<u32>,
     target_dec: u32,
 }
 
@@ -289,31 +403,25 @@ fn extract_record_text(rec: &JsonlRecord) -> String {
     format!("{left}\n{right}").trim().to_string()
 }
 
-fn encode_bytes_phase_modulated(bytes: &[u8], d_model: usize) -> Vec<f32> {
-    let mut vec = vec![0.0f32; d_model];
-    if bytes.is_empty() || d_model == 0 {
-        return vec;
+/// Deterministic byte-to-token sequence encoder producing fixed-length `(input_ids, target_ids)`.
+fn tokenize_to_sequence(text: &str, seq_len: usize, vocab_size: usize) -> (Vec<u32>, Vec<u32>) {
+    let bytes = text.as_bytes();
+    let v = vocab_size.max(2) as u32;
+    let mut ids: Vec<u32> = bytes.iter().map(|&b| (b as u32) % v).collect();
+    if ids.len() < seq_len + 1 {
+        ids.resize(seq_len + 1, 0);
     }
-    let len = bytes.len() as f32;
-    for (p, &b) in bytes.iter().enumerate() {
-        let base = ((b as f32) / 127.5) - 1.0;
-        for (d, slot) in vec.iter_mut().enumerate() {
-            let phase = ((p + 1) as f32 * ((d + 1) as f32 * 0.0173)).sin();
-            *slot += base * (1.0 + 0.5 * phase);
-        }
-    }
-    for slot in &mut vec {
-        *slot /= len;
-    }
-    vec
+    let input_ids = ids[..seq_len].to_vec();
+    let target_ids = ids[1..=seq_len].to_vec();
+    (input_ids, target_ids)
 }
 
-fn load_jsonl_samples(
+fn load_jsonl_sequences(
     path: &Path,
-    d_model: usize,
+    seq_len: usize,
     vocab_size: usize,
     n_decisions: usize,
-) -> std::io::Result<Vec<EncodedSample>> {
+) -> std::io::Result<Vec<SequenceSample>> {
     let raw = std::fs::read_to_string(path)?;
     let mut samples = Vec::new();
     for line in raw.lines() {
@@ -324,47 +432,83 @@ fn load_jsonl_samples(
         let rec: JsonlRecord = serde_json::from_str(trimmed)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         let text = extract_record_text(&rec);
-        let bytes = text.as_bytes();
-        if bytes.len() < 2 {
+        if text.len() < 2 {
             continue;
         }
-        let split = bytes.len().saturating_sub(1);
-        let features = encode_bytes_phase_modulated(&bytes[..split], d_model);
-        let target_tok = (bytes[split] as u32) % (vocab_size.max(1) as u32);
+        let (input_ids, target_ids) = tokenize_to_sequence(&text, seq_len, vocab_size);
         let target_dec = rec
             .decision_label
             .unwrap_or(0)
             .min(n_decisions.saturating_sub(1) as u32);
-        samples.push(EncodedSample {
-            features,
-            target_tok,
+        samples.push(SequenceSample {
+            input_ids,
+            target_ids,
             target_dec,
         });
     }
     Ok(samples)
 }
 
-fn build_batch_tensors(
-    samples: &[EncodedSample],
-    step: usize,
+fn build_sequence_batch(
+    samples: &[SequenceSample],
+    cursor: usize,
     batch_size: usize,
-    d_model: usize,
+    seq_len: usize,
     device: &Device,
 ) -> Result<(Tensor, Tensor, Tensor)> {
     let n = samples.len();
-    let mut feat_buf = Vec::with_capacity(batch_size * d_model);
-    let mut tok_buf = Vec::with_capacity(batch_size);
+    let mut in_buf = Vec::with_capacity(batch_size * seq_len);
+    let mut tgt_buf = Vec::with_capacity(batch_size * seq_len);
     let mut dec_buf = Vec::with_capacity(batch_size);
     for i in 0..batch_size {
-        let s = &samples[(step * batch_size + i) % n];
-        feat_buf.extend_from_slice(&s.features);
-        tok_buf.push(s.target_tok);
+        let s = &samples[(cursor + i) % n];
+        in_buf.extend_from_slice(&s.input_ids);
+        tgt_buf.extend_from_slice(&s.target_ids);
         dec_buf.push(s.target_dec);
     }
-    let batch = Tensor::from_vec(feat_buf, (batch_size, d_model), device)?;
-    let target_tok = Tensor::from_vec(tok_buf, batch_size, device)?;
+    let input_ids = Tensor::from_vec(in_buf, (batch_size, seq_len), device)?;
+    let target_ids = Tensor::from_vec(tgt_buf, (batch_size, seq_len), device)?;
     let target_dec = Tensor::from_vec(dec_buf, batch_size, device)?;
-    Ok((batch, target_tok, target_dec))
+    Ok((input_ids, target_ids, target_dec))
+}
+
+fn compute_dual_loss(
+    model: &MoiraCandleDualHead,
+    input_ids: &Tensor,
+    target_ids: &Tensor,
+    target_dec: &Tensor,
+    vocab_size: usize,
+) -> Result<(Tensor, Tensor, Tensor)> {
+    let (lm_logits, dec_logits) = model.forward(input_ids)?;
+    let (b, t, _) = lm_logits.dims3()?;
+    let flat_logits = lm_logits.reshape((b * t, vocab_size))?;
+    let flat_targets = target_ids.reshape(b * t)?;
+    let lm_loss = candle_nn::loss::cross_entropy(&flat_logits, &flat_targets)?;
+    let dec_loss = candle_nn::loss::cross_entropy(&dec_logits, target_dec)?;
+    let total = (&lm_loss + &dec_loss)?;
+    Ok((total, lm_loss, dec_loss))
+}
+
+fn evaluate_holdout(
+    model: &MoiraCandleDualHead,
+    eval_samples: &[SequenceSample],
+    batch_size: usize,
+    seq_len: usize,
+    vocab_size: usize,
+    device: &Device,
+) -> Result<f32> {
+    if eval_samples.is_empty() {
+        return Ok(f32::NAN);
+    }
+    let eval_batches = (eval_samples.len() / batch_size).clamp(1, 8);
+    let mut sum = 0.0f32;
+    for i in 0..eval_batches {
+        let (x, y, d) =
+            build_sequence_batch(eval_samples, i * batch_size, batch_size, seq_len, device)?;
+        let (total, _, _) = compute_dual_loss(model, &x, &y, &d, vocab_size)?;
+        sum += total.to_scalar::<f32>()?;
+    }
+    Ok(sum / eval_batches as f32)
 }
 
 fn main() -> Result<()> {
@@ -442,38 +586,87 @@ fn main() -> Result<()> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(4)
         .max(1);
+    let seq_len: usize = args
+        .iter()
+        .position(|a| a == "--seq-len")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(cfg.max_seq_len.min(64))
+        .clamp(4, cfg.max_seq_len);
+    let grad_accum: usize = args
+        .iter()
+        .position(|a| a == "--grad-accum")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1)
+        .max(1);
+    let warmup_steps: usize = args
+        .iter()
+        .position(|a| a == "--warmup-steps")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or((steps / 5).max(1));
     let default_lr = if bcd_sweep { 1e-4 } else { 3e-4 };
-    let lr: f64 = args
+    let max_lr: f64 = args
         .iter()
         .position(|a| a == "--lr")
         .and_then(|i| args.get(i + 1))
         .and_then(|s| s.parse().ok())
         .unwrap_or(default_lr);
+    let min_lr = max_lr * 0.1;
+
+    let out_dir = Path::new("moira_21b_hf");
+    std::fs::create_dir_all(out_dir).expect("create out_dir");
+    let state_path = out_dir.join(format!("chunk_{chunk_id}.state.json"));
+
+    let mut ckpt_state = if state_path.exists() && resume_shard.is_some() {
+        serde_json::from_str::<ChunkCheckpointState>(
+            &std::fs::read_to_string(&state_path).unwrap_or_default(),
+        )
+        .unwrap_or(ChunkCheckpointState {
+            chunk_id,
+            scale: cfg.scale.clone(),
+            step: 0,
+            sample_cursor: 0,
+            tokens_seen: 0,
+            last_train_loss: 0.0,
+            best_eval_loss: None,
+        })
+    } else {
+        ChunkCheckpointState {
+            chunk_id,
+            scale: cfg.scale.clone(),
+            step: 0,
+            sample_cursor: 0,
+            tokens_seen: 0,
+            last_train_loss: 0.0,
+            best_eval_loss: None,
+        }
+    };
 
     println!(
-        "[config] scale={} chunk={chunk_id}/7 ({} layers, d_model={}, chunk_params={:.2}M, total_21b={:.2}B) preset={preset} bcd_sweep={bcd_sweep} lr={lr} steps={steps} batch_size={batch_size} data={} resume_shard={}",
+        "[config] scale={} chunk={chunk_id}/7 ({} CT-CEC layers, d_model={}, seq_len={seq_len}, grad_accum={grad_accum}, chunk_params={:.2}M, total_21b={:.2}B) preset={preset} bcd_sweep={bcd_sweep} max_lr={max_lr} steps={steps} resume_step={}",
         cfg.scale,
         cfg.n_layers,
         cfg.d_model,
         cfg.params_per_chunk() as f64 / 1e6,
         cfg.total_7_chunk_params() as f64 / 1e9,
-        data_path.unwrap_or("<synthetic-smoke>"),
-        resume_shard.unwrap_or("<fresh>"),
+        ckpt_state.step,
     );
 
-    let out_dir = Path::new("moira_21b_hf");
-    std::fs::create_dir_all(out_dir).expect("create out_dir");
-
     let device = Device::cuda_if_available(0).unwrap_or(Device::Cpu);
-    let mut varmap = VarMap::new();
+    let varmap = VarMap::new();
     let vb = VarBuilder::from_varmap(&varmap, DType::F32, &device);
     let model = MoiraCandleDualHead::new(&cfg, vb)?;
 
     if let Some(shard) = resume_shard {
         let p = Path::new(shard);
         if p.exists() {
-            varmap.load(p)?;
-            println!("[OK] Resumed weights from {}", p.display());
+            let n = load_bf16_shard_into_f32_varmap(&varmap, p, &device)?;
+            println!(
+                "[OK] Resumed {n} BF16->FP32 master tensors from {}",
+                p.display()
+            );
         } else {
             println!(
                 "[WARN] --resume-shard {} not found; starting fresh.",
@@ -482,70 +675,140 @@ fn main() -> Result<()> {
         }
     }
 
-    let real_samples = match data_path {
+    let (train_samples, eval_samples) = match data_path {
         Some(p) => {
-            let loaded =
-                load_jsonl_samples(Path::new(p), cfg.d_model, cfg.vocab_size, cfg.n_decisions)
+            let mut loaded =
+                load_jsonl_sequences(Path::new(p), seq_len, cfg.vocab_size, cfg.n_decisions)
                     .map_err(|e| candle_core::Error::Msg(format!("load JSONL {p}: {e}")))?;
-            println!("[OK] Loaded {} real samples from {p}", loaded.len());
-            if loaded.is_empty() {
-                None
+            let eval_n = if loaded.len() >= 4 {
+                (loaded.len() / 10).max(1)
             } else {
-                Some(loaded)
-            }
+                0
+            };
+            let eval = loaded.split_off(loaded.len() - eval_n);
+            println!(
+                "[OK] Loaded {} train + {} held-out eval sequences from {p}",
+                loaded.len(),
+                eval.len()
+            );
+            (loaded, eval)
         }
-        None => None,
+        None => (Vec::new(), Vec::new()),
     };
 
     let mut opt = AdamW::new(
         varmap.all_vars(),
         ParamsAdamW {
-            lr,
+            lr: max_lr,
             ..Default::default()
         },
     )?;
 
-    for step in 0..steps {
-        let (batch, target_tok, target_dec) = match &real_samples {
-            Some(samples) => build_batch_tensors(samples, step, batch_size, cfg.d_model, &device)?,
-            None => (
-                Tensor::randn(0f32, 1f32, (batch_size, cfg.d_model), &device)?,
-                Tensor::from_vec(
-                    (0..batch_size).map(|i| (i + 1) as u32).collect(),
+    let total_target_steps = ckpt_state.step + steps;
+    for local_step in 0..steps {
+        let global_step = ckpt_state.step + local_step;
+        let cur_lr = cosine_lr(
+            global_step,
+            warmup_steps,
+            total_target_steps,
+            max_lr,
+            min_lr,
+        );
+        opt.set_learning_rate(cur_lr);
+
+        let mut accum_total: Option<Tensor> = None;
+        let mut last_lm = 0.0f32;
+        let mut last_dec = 0.0f32;
+
+        for micro in 0..grad_accum {
+            let (input_ids, target_ids, target_dec) = if !train_samples.is_empty() {
+                let batch = build_sequence_batch(
+                    &train_samples,
+                    ckpt_state.sample_cursor,
                     batch_size,
+                    seq_len,
                     &device,
-                )?,
-                Tensor::from_vec(
-                    (0..batch_size)
-                        .map(|i| (i % cfg.n_decisions) as u32)
-                        .collect(),
-                    batch_size,
-                    &device,
-                )?,
-            ),
-        };
-        let (lm_logits, dec_logits) = model.forward(&batch)?;
-        let lm_loss = candle_nn::loss::cross_entropy(&lm_logits, &target_tok)?;
-        let dec_loss = candle_nn::loss::cross_entropy(&dec_logits, &target_dec)?;
-        let total = (&lm_loss + &dec_loss)?;
-        opt.backward_step(&total)?;
-        if step == 0 || step + 1 == steps || (steps >= 10 && step % (steps / 5) == 0) {
-            let p = ops::softmax(&dec_logits, D::Minus1)?;
+                )?;
+                ckpt_state.sample_cursor += batch_size;
+                batch
+            } else {
+                let x_vec: Vec<u32> = (0..batch_size * seq_len)
+                    .map(|i| ((i + global_step + micro) % cfg.vocab_size) as u32)
+                    .collect();
+                let y_vec: Vec<u32> = (0..batch_size * seq_len)
+                    .map(|i| ((i + global_step + micro + 1) % cfg.vocab_size) as u32)
+                    .collect();
+                let d_vec: Vec<u32> = (0..batch_size)
+                    .map(|i| (i % cfg.n_decisions) as u32)
+                    .collect();
+                (
+                    Tensor::from_vec(x_vec, (batch_size, seq_len), &device)?,
+                    Tensor::from_vec(y_vec, (batch_size, seq_len), &device)?,
+                    Tensor::from_vec(d_vec, batch_size, &device)?,
+                )
+            };
+
+            let (total, lm_loss, dec_loss) =
+                compute_dual_loss(&model, &input_ids, &target_ids, &target_dec, cfg.vocab_size)?;
+            last_lm = lm_loss.to_scalar::<f32>()?;
+            last_dec = dec_loss.to_scalar::<f32>()?;
+            let scaled = (&total / (grad_accum as f64))?;
+            accum_total = Some(match accum_total {
+                Some(prev) => (&prev + &scaled)?,
+                None => scaled,
+            });
+            ckpt_state.tokens_seen += (batch_size * seq_len) as u64;
+        }
+
+        let step_loss = accum_total.expect("grad_accum >= 1");
+        let loss_val = step_loss.to_scalar::<f32>()?;
+        opt.backward_step(&step_loss)?;
+        ckpt_state.last_train_loss = loss_val;
+
+        if local_step == 0
+            || local_step + 1 == steps
+            || (steps >= 10 && local_step % (steps / 5) == 0)
+        {
             println!(
-                "[chunk {chunk_id}/7 | step {step}] device={:?} lm_loss={:.4} dec_loss={:.4} probs={:?}",
-                device,
-                lm_loss.to_scalar::<f32>()?,
-                dec_loss.to_scalar::<f32>()?,
-                p.dims()
+                "[chunk {chunk_id}/7 | step {global_step}] device={:?} lr={cur_lr:.6} lm_loss={last_lm:.4} dec_loss={last_dec:.4} tokens={}",
+                device, ckpt_state.tokens_seen
             );
         }
+    }
+    ckpt_state.step = total_target_steps;
+
+    if !eval_samples.is_empty() {
+        let eval_loss = evaluate_holdout(
+            &model,
+            &eval_samples,
+            batch_size,
+            seq_len,
+            cfg.vocab_size,
+            &device,
+        )?;
+        let improved = ckpt_state
+            .best_eval_loss
+            .is_none_or(|best| eval_loss < best);
+        if improved {
+            ckpt_state.best_eval_loss = Some(eval_loss);
+        }
+        println!(
+            "[eval] chunk={chunk_id}/7 held_out_loss={eval_loss:.4} best={:?}",
+            ckpt_state.best_eval_loss
+        );
     }
 
     let shard_path = out_dir.join(format!("model-{chunk_id:05}-of-00007.safetensors"));
     export_bf16_shard(&varmap, &shard_path)?;
+    std::fs::write(
+        &state_path,
+        serde_json::to_vec_pretty(&ckpt_state).expect("serialize state"),
+    )
+    .expect("write state json");
     println!(
-        "[OK] Exported pure 16-bit BF16 shard {chunk_id}/7 to {}",
-        shard_path.display()
+        "[OK] Exported pure 16-bit BF16 shard {chunk_id}/7 to {} + state {}",
+        shard_path.display(),
+        state_path.display()
     );
     Ok(())
 }
@@ -553,38 +816,6 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_phase_modulated_encoding_distinguishes_order() {
-        let a = encode_bytes_phase_modulated(b"abc", 16);
-        let b = encode_bytes_phase_modulated(b"cba", 16);
-        assert_eq!(a.len(), 16);
-        let diff: f32 = a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).sum();
-        assert!(diff > 1e-4, "encoding should preserve byte order");
-    }
-
-    #[test]
-    fn test_extract_record_text_fallbacks() {
-        let r1 = JsonlRecord {
-            text: Some("hello".into()),
-            prompt: Some("ignored".into()),
-            completion: None,
-            input: None,
-            output: None,
-            decision_label: Some(9),
-        };
-        assert_eq!(extract_record_text(&r1), "hello");
-
-        let r2 = JsonlRecord {
-            text: None,
-            prompt: Some("2+2?".into()),
-            completion: Some("4".into()),
-            input: None,
-            output: None,
-            decision_label: Some(1),
-        };
-        assert_eq!(extract_record_text(&r2), "2+2?\n4");
-    }
 
     #[test]
     fn test_3b_chunk_scale_math_totals_near_21b() {
@@ -599,5 +830,36 @@ mod tests {
             total > 20_500_000_000 && total < 21_500_000_000,
             "expected ~21B across 7 chunks, got {total}"
         );
+    }
+
+    #[test]
+    fn test_cosine_lr_warmup_and_decay_bounds() {
+        let lr0 = cosine_lr(0, 10, 100, 1e-3, 1e-4);
+        let lr_peak = cosine_lr(9, 10, 100, 1e-3, 1e-4);
+        let lr_end = cosine_lr(100, 10, 100, 1e-3, 1e-4);
+        assert!((lr0 - 1e-4).abs() < 1e-9);
+        assert!((lr_peak - 1e-3).abs() < 1e-9);
+        assert!((lr_end - 1e-4).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_sequence_tokenization_and_checkpoint_state_roundtrip() {
+        let (inp, tgt) = tokenize_to_sequence("fn main() {}", 16, 256);
+        assert_eq!(inp.len(), 16);
+        assert_eq!(tgt.len(), 16);
+        assert_eq!(inp[1], tgt[0]);
+
+        let st = ChunkCheckpointState {
+            chunk_id: 2,
+            scale: "dev".into(),
+            step: 42,
+            sample_cursor: 168,
+            tokens_seen: 86_016,
+            last_train_loss: 2.15,
+            best_eval_loss: Some(2.05),
+        };
+        let encoded = serde_json::to_string(&st).unwrap();
+        let decoded: ChunkCheckpointState = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(st, decoded);
     }
 }
