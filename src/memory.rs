@@ -155,9 +155,86 @@ impl MemorySupervisor {
     }
 }
 
+/// Source trust tier preventing untrusted external text from poisoning verified long-term facts.
+#[allow(dead_code)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+pub enum TrustLevel {
+    UntrustedExternal,
+    UserProvided,
+    ToolVerified,
+    SystemContract,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ProvenanceMemoryEntry {
+    pub id: String,
+    pub content: String,
+    pub trust: TrustLevel,
+    pub created_epoch_secs: u64,
+    pub ttl_secs: u64,
+    pub verified_by_receipt: Option<String>,
+    pub superseded_by: Option<String>,
+}
+
+/// Provenance-tagged episodic memory store with TTL expiry, superseding, and untrusted quarantine.
+#[allow(dead_code)]
+#[derive(Default)]
+pub struct ProvenanceMemoryStore {
+    entries: Vec<ProvenanceMemoryEntry>,
+}
+
+#[allow(dead_code)]
+impl ProvenanceMemoryStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn admit(&mut self, entry: ProvenanceMemoryEntry) -> Result<(), String> {
+        if entry.trust == TrustLevel::UntrustedExternal && entry.verified_by_receipt.is_none() {
+            return Err(
+                "quarantined: untrusted external memory requires a verification receipt"
+                    .to_string(),
+            );
+        }
+        self.entries.push(entry);
+        Ok(())
+    }
+
+    pub fn supersede(&mut self, old_id: &str, new_id: impl Into<String>) {
+        let new_id = new_id.into();
+        for e in &mut self.entries {
+            if e.id == old_id {
+                e.superseded_by = Some(new_id.clone());
+            }
+        }
+    }
+
+    /// Returns only active (non-expired, non-superseded) entries meeting `min_trust`.
+    pub fn query_active(
+        &self,
+        now_epoch_secs: u64,
+        min_trust: TrustLevel,
+    ) -> Vec<&ProvenanceMemoryEntry> {
+        self.entries
+            .iter()
+            .filter(|e| {
+                e.superseded_by.is_none()
+                    && e.trust >= min_trust
+                    && now_epoch_secs <= e.created_epoch_secs.saturating_add(e.ttl_secs)
+            })
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{MemorySupervisor, USER_IS_ACTIVE, crc32_ieee};
+    use super::{
+        MemorySupervisor, ProvenanceMemoryEntry, ProvenanceMemoryStore, TrustLevel, USER_IS_ACTIVE,
+        crc32_ieee,
+    };
     use std::sync::atomic::Ordering;
 
     #[test]
@@ -190,5 +267,37 @@ mod tests {
         assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_provenance_memory_quarantine_ttl_and_superseding() {
+        let mut store = ProvenanceMemoryStore::new();
+        let unverified = ProvenanceMemoryEntry {
+            id: "ext-1".into(),
+            content: "untrusted web snippet".into(),
+            trust: TrustLevel::UntrustedExternal,
+            created_epoch_secs: 1000,
+            ttl_secs: 3600,
+            verified_by_receipt: None,
+            superseded_by: None,
+        };
+        assert!(store.admit(unverified).is_err());
+
+        store
+            .admit(ProvenanceMemoryEntry {
+                id: "fact-1".into(),
+                content: "build passed".into(),
+                trust: TrustLevel::ToolVerified,
+                created_epoch_secs: 1000,
+                ttl_secs: 500,
+                verified_by_receipt: Some("sha256-ok".into()),
+                superseded_by: None,
+            })
+            .unwrap();
+        assert_eq!(store.query_active(1200, TrustLevel::UserProvided).len(), 1);
+        assert_eq!(store.query_active(1600, TrustLevel::UserProvided).len(), 0); // expired
+
+        store.supersede("fact-1", "fact-2");
+        assert_eq!(store.query_active(1200, TrustLevel::UserProvided).len(), 0); // superseded
     }
 }

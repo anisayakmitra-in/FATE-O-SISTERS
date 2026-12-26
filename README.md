@@ -494,7 +494,9 @@ python -m pytest research/tests -p no:cacheprovider
 | `docs/guides/candidate-worker.md` | Permit, staging, budget, artifact, and isolation contract for candidate work |
 | `docs/guides/lora-candidates.md` | LoRA dataset, training, artifact, and evaluation contract |
 | `kaggle/` | Private Kaggle M2 FP32 train-save-resume script |
-| `src/main.rs` and `Cargo.toml` | Unified 100% Rust CLI (`infer`, `generate [prompt]`, `train [--push-hf]`, `plan-21b [--export-demo <dir>]`, `colab-agent`, `colab-ctl`, `push-hf`) |
+| `src/main.rs` and `Cargo.toml` | Unified 100% Rust CLI (`infer`, `generate [prompt]`, `train [--push-hf]`, `plan-21b [--export-demo <dir>]`, `agent-demo [--effort ...]`, `colab-agent`, `colab-ctl`, `push-hf`) |
+| `src/ct_cec.rs` | Post-Transformer **Cayley-Tropical Contractive Equilibrium Core (CT-CEC)**: $O(L \cdot d)$ $SO(d)$ Givens-Cayley rotations, Lyapunov stability, 2-Lipschitz tropical DC mixer, and Banach fixed-point `EffortLevel` (`Low..Max`) solver |
+| `src/agent_graph.rs`, `src/tool_protocol.rs`, `src/agent_verify.rs` | Standalone, harness-agnostic Rust agentic contracts: DAG task graph + loop guard, open tool protocol + single-use SHA-256 permits, and verify-before-commit receipts |
 | `src/moira_v2.rs` | `MultiHeadLatentAttention` (compressed KV cache MLA), `AuxLossFreeMoeRouter`, and dual-head Text + Decision (`MinMaxPlusDense`) module |
 | `src/multimodal.rs` | Adaptive-FPS Image/Video/Audio encoder, adaptive thinking controller, and high-res moment re-inspection planner |
 | `src/chunked_21b.rs` | Pure 16-bit `BF16` RNE conversion, `7 × 3B → 21B` VRAM plan, `0x0000` zero-loss residual stitch, cyclic BCD, TIES merge, and 7-shard `.safetensors` exporter |

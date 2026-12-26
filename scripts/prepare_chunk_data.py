@@ -41,7 +41,20 @@ def normalize_row(row: dict[str, Any], source_id: str, chunk_id: int) -> dict[st
     answer = next((str(row[k]).strip() for k in ANSWER_FIELDS if row.get(k)), "")
     if not prompt and not answer:
         return None
-    text = f"{prompt}\n{answer}".strip() if (prompt and answer) else (prompt or answer)
+    if chunk_id == 4:
+        # Standalone MOIRA agentic trajectory contract: plan -> tool -> verify -> finish
+        text = json.dumps(
+            {
+                "phase": "plan_tool_verify_finish",
+                "effort": "high",
+                "goal": prompt,
+                "action": answer,
+                "verify_before_commit": True,
+            },
+            ensure_ascii=False,
+        )
+    else:
+        text = f"{prompt}\n{answer}".strip() if (prompt and answer) else (prompt or answer)
     digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
     return {
         "source_id": source_id,
