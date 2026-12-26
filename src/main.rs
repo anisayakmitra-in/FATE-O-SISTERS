@@ -9,8 +9,12 @@
 //   - `colab-ctl <status|logs|exec|kill|ping|pull|pair>`: Control Google Colab from Antigravity
 //   - `push-hf`: Upload compiled `.safetensors` and `.pnn` artifacts to Hugging Face Hub
 
+mod agent_graph;
+mod agent_verify;
 mod chunked_21b;
 mod colab;
+mod ct_cec;
+mod data_prep;
 mod data_sifter;
 mod decision;
 mod engine;
@@ -19,6 +23,7 @@ mod memory;
 mod moira_v2;
 mod multimodal;
 mod pnn;
+mod tool_protocol;
 mod tsk;
 
 use colab::DEFAULT_REPO_ID;
@@ -154,9 +159,87 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
         }
+        "agent-demo" => {
+            let effort_arg = args
+                .iter()
+                .position(|a| a == "--effort")
+                .and_then(|i| args.get(i + 1))
+                .map(String::as_str)
+                .unwrap_or("high");
+            let effort = ct_cec::EffortLevel::parse(effort_arg);
+            let guardrail = args
+                .iter()
+                .position(|a| a == "--guardrail")
+                .and_then(|i| args.get(i + 1))
+                .map(|s| tool_protocol::GuardrailMode::parse(s))
+                .unwrap_or_else(tool_protocol::GuardrailMode::from_env);
+
+            let core = ct_cec::CayleyTropicalEquilibriumCore::new(16, 0.85, 0.65, 369);
+            let inputs = vec![vec![0.4; 16], vec![-0.2; 16], vec![0.7; 16]];
+            let (_eq_state, trace) = core.forward(&inputs, effort);
+
+            let mut graph = agent_graph::AgentTaskGraph::new("Standalone verified goal", effort);
+            graph.add_node("inspect", "Read target metadata", vec![], 2)?;
+            graph.add_node(
+                "apply",
+                "Write verified artifact",
+                vec!["inspect".into()],
+                2,
+            )?;
+
+            let mut gate = tool_protocol::OpenToolGate::with_guardrail(guardrail);
+            gate.register_tool("fs_read");
+            let read_inv = tool_protocol::ToolInvocation {
+                tool_name: "fs_read".into(),
+                args_json: r#"{"path":"Cargo.toml"}"#.into(),
+                side_effect: tool_protocol::SideEffectLevel::ReadOnly,
+                idempotency_key: "demo-1".into(),
+                timeout_ms: 2000,
+                dry_run: false,
+            };
+            let decision = gate.evaluate(&read_inv);
+
+            graph.start_node("inspect")?;
+            let (verdict, receipt) = agent_verify::verify_before_commit(
+                "inspect",
+                vec![agent_verify::CheckOutcome {
+                    kind: agent_verify::CheckKind::SchemaValid,
+                    passed: decision == tool_protocol::PolicyDecision::Allow,
+                    detail: "read-only tool allowed".into(),
+                }],
+                1,
+                2,
+            );
+            graph.mark_verified("inspect", receipt.receipt_sha256.clone())?;
+
+            let mut mem = memory::ProvenanceMemoryStore::new();
+            mem.admit(memory::ProvenanceMemoryEntry {
+                id: "m-1".into(),
+                content: "inspect step verified".into(),
+                trust: memory::TrustLevel::ToolVerified,
+                created_epoch_secs: 1_700_000_000,
+                ttl_secs: 3600,
+                verified_by_receipt: Some(receipt.receipt_sha256.clone()),
+                superseded_by: None,
+            })?;
+
+            let summary = serde_json::json!({
+                "effort": effort,
+                "guardrail": guardrail,
+                "ct_cec_trace": trace,
+                "tool_decision": decision,
+                "verify_verdict": verdict,
+                "checkpoint_digest": graph.checkpoint_digest(),
+                "active_verified_memories": mem.query_active(1_700_000_100, memory::TrustLevel::ToolVerified).len(),
+            });
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+        }
+        "prepare-data" => {
+            data_prep::run_prepare_data_cli(&args[1..])?;
+        }
         other => {
             eprintln!(
-                "Unknown subcommand '{other}'. Supported: infer | generate [prompt] | train [--push-hf] | plan-21b [--export-demo <dir>] | colab-agent | colab-ctl | push-hf"
+                "Unknown subcommand '{other}'. Supported: infer | generate [prompt] | train [--push-hf] | plan-21b [--export-demo <dir>] | prepare-data --chunk <1..7> [--list|--demo|--max-rows <N>] | agent-demo [--effort low|medium|high|xhigh|max] [--guardrail on|off] | colab-agent | colab-ctl | push-hf"
             );
             std::process::exit(2);
         }

@@ -1,7 +1,7 @@
 # MOIRA `7 × 3B → 21B` Pure `BF16` Training Curriculum & Dataset Guide
 
 Single unified model: **MOIRA** (`21B total`, pure 16-bit `BF16`, `6.0 GB` per shard / `42.0 GB` total).
-Machine-readable manifest: [`research/configs/chunks-7x3b.toml`](../../research/configs/chunks-7x3b.toml).
+Machine-readable manifest: [`configs/chunks-7x3b.toml`](../../configs/chunks-7x3b.toml).
 
 > **Honest Status:** This repository contains no trained 3B or 21B checkpoint yet. The Rust modules verify the `BF16` RNE math, `0x0000` zero-loss residual stitch, cyclic BCD descent, TIES sign-election merge, and 7-shard `.safetensors` export; `moira-candle/` is the HuggingFace `candle` trainer scaffold awaiting real JSONL data runs on Colab Pro.
 
@@ -57,8 +57,8 @@ Machine-readable manifest: [`research/configs/chunks-7x3b.toml`](../../research/
 # 1. One-time environment setup on a Colab Pro L4/A100 runtime (or open notebooks/train_moira_7x3b_colab_pro.ipynb):
 bash scripts/setup_colab_pro_moira.sh
 
-# 2. Prepare normalized JSONL slice for chunk 1 (use --demo for offline smoke testing):
-python3 scripts/prepare_chunk_data.py --chunk 1 --max-rows 5000 --out data/chunk_1.jsonl
+# 2. Prepare normalized JSONL slice in 100% Rust (use --demo for offline smoke testing):
+cargo run --release --locked -- prepare-data --chunk 1 --max-rows 5000 --out data/chunk_1.jsonl
 
 # 3. Run a single 3B BF16 chunk (automatically backs up shard + SHA-256 to Drive/HF if configured):
 bash scripts/run_chunk_colab_pro.sh --chunk 1 --preset pro-l4 --data data/chunk_1.jsonl
