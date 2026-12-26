@@ -93,22 +93,31 @@ impl MoiraCandleConfig {
         self.params_per_block() * (self.n_layers as u64) + d * d
     }
 
-    /// Exact parameter count for shared embeddings + dual heads.
+    /// Exact parameter count for shared token embedding + final norm + dual heads (RoPE is parameter-free).
     pub fn shared_head_params(&self) -> u64 {
         let d = self.d_model as u64;
         let v = self.vocab_size as u64;
-        let s = self.max_seq_len as u64;
         let nd = self.n_decisions as u64;
         let tok_emb = v * d;
-        let pos_emb = s * d;
+        let final_norm = d;
         let lm_head = d * v + v;
         let dec_head = d * nd + nd;
-        tok_emb + pos_emb + lm_head + dec_head
+        tok_emb + final_norm + lm_head + dec_head
     }
 
     /// Total parameters across all 7 BF16 chunks plus shared embeddings & dual heads.
     pub fn total_7_chunk_params(&self) -> u64 {
         7 * self.params_per_chunk() + self.shared_head_params()
+    }
+}
+
+/// Canonical decision-head loss weight per chunk matching `configs/chunks-7x3b.toml`.
+/// Pure text/math/code/cyber/science/multimodal chunks use `0.0` so they never bias `decision_head`.
+pub fn default_dec_weight(chunk_id: usize) -> f64 {
+    match chunk_id {
+        4 => 1.0,
+        7 => 0.25,
+        _ => 0.0,
     }
 }
 
@@ -208,17 +217,79 @@ impl MoiraCtCecBlock {
         Tensor::cat(&[y0, y1], 3)?.reshape((b, t_len, d))
     }
 
+    /// Rotary Positional Encoding (RoPE) on `[B, T, D]` — parameter-free and extrapolates beyond `max_seq_len`.
+    fn apply_rope(x: &Tensor) -> Result<Tensor> {
+        let (b, t_len, d) = x.dims3()?;
+        let pairs = d / 2;
+        let mut cos_v = Vec::with_capacity(t_len * pairs);
+        let mut sin_v = Vec::with_capacity(t_len * pairs);
+        for t in 0..t_len {
+            for i in 0..pairs {
+                let theta = (t as f64) / 10_000.0_f64.powf((2 * i) as f64 / d as f64);
+                cos_v.push(theta.cos() as f32);
+                sin_v.push(theta.sin() as f32);
+            }
+        }
+        let cos = Tensor::from_vec(cos_v, (1, t_len, pairs, 1), x.device())?;
+        let sin = Tensor::from_vec(sin_v, (1, t_len, pairs, 1), x.device())?;
+        let x_pairs = x.reshape((b, t_len, pairs, 2))?;
+        let x0 = x_pairs.narrow(3, 0, 1)?;
+        let x1 = x_pairs.narrow(3, 1, 1)?;
+        let y0 = (cos.broadcast_mul(&x0)? - sin.broadcast_mul(&x1)?)?;
+        let y1 = (sin.broadcast_mul(&x0)? + cos.broadcast_mul(&x1)?)?;
+        Tensor::cat(&[y0, y1], 3)?.reshape((b, t_len, d))
+    }
+
+    /// Strictly causal Lyapunov exponential-decay matrix `M[t, s] = (1 - lambda) * lambda^(t - s)` for `s <= t`, `0` for `s > t`.
+    fn build_causal_decay_matrix(t_len: usize, lambda: f32, device: &Device) -> Result<Tensor> {
+        let mut data = vec![0.0f32; t_len * t_len];
+        for t in 0..t_len {
+            let mut pow = 1.0f32 - lambda;
+            for s in (0..=t).rev() {
+                data[t * t_len + s] = pow;
+                pow *= lambda;
+            }
+        }
+        Tensor::from_vec(data, (1, t_len, t_len), device)
+    }
+
+    /// Strictly causal additive attention mask (`0.0` for `s <= t`, `-1e9` for `s > t`).
+    fn build_causal_attn_mask(t_len: usize, device: &Device) -> Result<Tensor> {
+        let mut data = vec![0.0f32; t_len * t_len];
+        for t in 0..t_len {
+            for s in (t + 1)..t_len {
+                data[t * t_len + s] = -1e9f32;
+            }
+        }
+        Tensor::from_vec(data, (1, t_len, t_len), device)
+    }
+
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        // 1. Orthogonal SO(d) Givens-Cayley mixing + Low-Rank Latent KV gated residual
+        let (_b, t_len, d) = x.dims3()?;
+        // 1. Orthogonal SO(d) Givens-Cayley rotation + RoPE + Strictly Causal Cross-Token Mixing
         let h1 = self.norm1.forward(x)?;
         let h_rot = self.apply_cayley_so_d(&h1)?;
-        let q = self.w_q.forward(&h_rot)?;
+        let q = Self::apply_rope(&self.w_q.forward(&h_rot)?)?;
         let c_kv = self.w_dkv.forward(&h_rot)?;
-        let k = self.w_uk.forward(&c_kv)?;
+        let k = Self::apply_rope(&self.w_uk.forward(&c_kv)?)?;
         let v = self.w_uv.forward(&c_kv)?;
-        let scale = (q.dims()[2] as f64).sqrt();
+
+        // Path A: Strictly causal Lyapunov-stable exponential-decay state scan over gated values
+        let scale = (d as f64).sqrt();
         let gate = ops::sigmoid(&((&q * &k)? / scale)?)?;
-        let attn_out = self.w_o.forward(&(&gate * &v)?)?;
+        let gated_v = (&gate * &v)?;
+        let decay_m = Self::build_causal_decay_matrix(t_len, 0.90, x.device())?;
+        let causal_state = decay_m.broadcast_matmul(&gated_v)?;
+
+        // Path B: Strictly causal compressed-KV latent self-attention (`[B, T, C]`)
+        let c_dim = c_kv.dims()[2] as f64;
+        let c_scores = (c_kv.matmul(&c_kv.transpose(1, 2)?)? / c_dim.sqrt())?;
+        let mask = Self::build_causal_attn_mask(t_len, x.device())?;
+        let c_attn = ops::softmax(&c_scores.broadcast_add(&mask)?, 2)?;
+        let latent_ctx = self.w_uv.forward(&c_attn.matmul(&c_kv)?)?;
+
+        let mixed = ((causal_state * 0.5)? + (latent_ctx * 0.5)?)?;
+        let attn_out = self.w_o.forward(&mixed)?;
         let x = (x + (attn_out * self.gamma)?)?;
 
         // 2. SwiGLU FFN residual with contractive damping
@@ -232,7 +303,6 @@ impl MoiraCtCecBlock {
 
 pub struct MoiraCandleDualHead {
     tok_emb: Embedding,
-    pos_emb: Embedding,
     blocks: Vec<MoiraCtCecBlock>,
     w_res_out: Linear,
     final_norm: RmsNorm,
@@ -257,7 +327,6 @@ impl MoiraCandleDualHead {
         let w_res_out = Linear::new(zero_w, None);
         Ok(Self {
             tok_emb: embedding(cfg.vocab_size, cfg.d_model, vb.pp("shared.tok_emb"))?,
-            pos_emb: embedding(cfg.max_seq_len, cfg.d_model, vb.pp("shared.pos_emb"))?,
             blocks,
             w_res_out,
             final_norm: rms_norm(cfg.d_model, 1e-5, vb.pp("shared.final_norm"))?,
@@ -267,15 +336,10 @@ impl MoiraCandleDualHead {
     }
 
     /// Forward pass over token IDs `[B, T]` returning:
-    /// - `lm_logits`: `[B, T, vocab_size]` (causal next-token logits)
+    /// - `lm_logits`: `[B, T, vocab_size]` (strictly causal next-token logits)
     /// - `decision_logits`: `[B, n_decisions]` (sequence-pooled policy logits)
     pub fn forward(&self, input_ids: &Tensor) -> Result<(Tensor, Tensor)> {
-        let (_b, t_len) = input_ids.dims2()?;
-        let pos_ids = Tensor::arange(0u32, t_len as u32, input_ids.device())?;
-        let tok = self.tok_emb.forward(input_ids)?;
-        let pos = self.pos_emb.forward(&pos_ids)?.unsqueeze(0)?;
-        let e = tok.broadcast_add(&pos)?;
-
+        let e = self.tok_emb.forward(input_ids)?;
         let mut h = e.clone();
         for blk in &self.blocks {
             h = blk.forward(&h)?;
@@ -322,6 +386,17 @@ fn load_bf16_shard_into_f32_varmap(
 fn write_7x3b_hf_index(dir: &Path, cfg: &MoiraCandleConfig) -> std::io::Result<()> {
     let mut weight_map = BTreeMap::new();
     let mut total_size = 0u64;
+    let shared_shard = "model-00001-of-00007.safetensors".to_string();
+    for shared_key in [
+        "shared.tok_emb.weight",
+        "shared.final_norm.weight",
+        "shared.lm_head.weight",
+        "shared.lm_head.bias",
+        "shared.decision_head.weight",
+        "shared.decision_head.bias",
+    ] {
+        weight_map.insert(shared_key.to_string(), shared_shard.clone());
+    }
     for k in 1..=7 {
         let shard = format!("model-{k:05}-of-00007.safetensors");
         let p = dir.join(&shard);
@@ -441,6 +516,59 @@ fn load_jsonl_texts(path: &Path) -> std::io::Result<Vec<String>> {
     Ok(texts)
 }
 
+/// Continuous sequence packing: concatenates tokenized documents with EOS separator (`0`)
+/// into full `[seq_len]` windows with zero wasted padding tokens.
+fn pack_sequences(
+    docs: &[(String, u32)],
+    tok: &MoiraBpeTokenizer,
+    seq_len: usize,
+    vocab_size: usize,
+    n_decisions: usize,
+) -> Vec<SequenceSample> {
+    let v = vocab_size.max(2) as u32;
+    let max_dec = n_decisions.saturating_sub(1) as u32;
+    let mut stream: Vec<u32> = Vec::new();
+    let mut labels: Vec<u32> = Vec::new();
+    for (text, dec) in docs {
+        if text.len() < 2 {
+            continue;
+        }
+        let ids: Vec<u32> = tok.encode(text).into_iter().map(|id| id % v).collect();
+        let d = (*dec).min(max_dec);
+        stream.extend_from_slice(&ids);
+        stream.push(0); // EOS boundary between packed documents
+        labels.resize(stream.len(), d);
+    }
+    let mut samples = Vec::new();
+    let mut pos = 0usize;
+    while pos + seq_len < stream.len() {
+        let input_ids = stream[pos..pos + seq_len].to_vec();
+        let target_ids = stream[pos + 1..pos + 1 + seq_len].to_vec();
+        let target_dec = labels[pos + seq_len - 1];
+        samples.push(SequenceSample {
+            input_ids,
+            target_ids,
+            target_dec,
+        });
+        pos += seq_len;
+    }
+    // Fallback for tiny corpora shorter than a single window
+    if samples.is_empty() && !docs.is_empty() {
+        for (text, dec) in docs {
+            if text.len() < 2 {
+                continue;
+            }
+            let (input_ids, target_ids) = tokenize_to_sequence(text, tok, seq_len, vocab_size);
+            samples.push(SequenceSample {
+                input_ids,
+                target_ids,
+                target_dec: (*dec).min(max_dec),
+            });
+        }
+    }
+    samples
+}
+
 fn load_jsonl_sequences(
     path: &Path,
     tok: &MoiraBpeTokenizer,
@@ -449,7 +577,7 @@ fn load_jsonl_sequences(
     n_decisions: usize,
 ) -> std::io::Result<Vec<SequenceSample>> {
     let raw = std::fs::read_to_string(path)?;
-    let mut samples = Vec::new();
+    let mut docs = Vec::new();
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -461,18 +589,9 @@ fn load_jsonl_sequences(
         if text.len() < 2 {
             continue;
         }
-        let (input_ids, target_ids) = tokenize_to_sequence(&text, tok, seq_len, vocab_size);
-        let target_dec = rec
-            .decision_label
-            .unwrap_or(0)
-            .min(n_decisions.saturating_sub(1) as u32);
-        samples.push(SequenceSample {
-            input_ids,
-            target_ids,
-            target_dec,
-        });
+        docs.push((text, rec.decision_label.unwrap_or(0)));
     }
-    Ok(samples)
+    Ok(pack_sequences(&docs, tok, seq_len, vocab_size, n_decisions))
 }
 
 fn build_sequence_batch(
@@ -504,6 +623,7 @@ fn compute_dual_loss(
     target_ids: &Tensor,
     target_dec: &Tensor,
     vocab_size: usize,
+    dec_weight: f64,
 ) -> Result<(Tensor, Tensor, Tensor)> {
     let (lm_logits, dec_logits) = model.forward(input_ids)?;
     let (b, t, _) = lm_logits.dims3()?;
@@ -511,7 +631,11 @@ fn compute_dual_loss(
     let flat_targets = target_ids.reshape(b * t)?;
     let lm_loss = candle_nn::loss::cross_entropy(&flat_logits, &flat_targets)?;
     let dec_loss = candle_nn::loss::cross_entropy(&dec_logits, target_dec)?;
-    let total = (&lm_loss + &dec_loss)?;
+    let total = if dec_weight > 0.0 {
+        (&lm_loss + (&dec_loss * dec_weight)?)?
+    } else {
+        lm_loss.clone()
+    };
     Ok((total, lm_loss, dec_loss))
 }
 
@@ -896,6 +1020,13 @@ fn main() -> Result<()> {
         },
     )?;
 
+    let dec_weight: f64 = args
+        .iter()
+        .position(|a| a == "--dec-weight")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| default_dec_weight(chunk_id));
+
     let total_target_steps = ckpt_state.step + steps;
     for local_step in 0..steps {
         let global_step = ckpt_state.step + local_step;
@@ -940,8 +1071,14 @@ fn main() -> Result<()> {
                 )
             };
 
-            let (total, lm_loss, dec_loss) =
-                compute_dual_loss(&model, &input_ids, &target_ids, &target_dec, cfg.vocab_size)?;
+            let (total, lm_loss, dec_loss) = compute_dual_loss(
+                &model,
+                &input_ids,
+                &target_ids,
+                &target_dec,
+                cfg.vocab_size,
+                dec_weight,
+            )?;
             last_lm = lm_loss.to_scalar::<f32>()?;
             last_dec = dec_loss.to_scalar::<f32>()?;
             let scaled = (&total / (grad_accum as f64))?;
@@ -962,7 +1099,7 @@ fn main() -> Result<()> {
             || (steps >= 10 && local_step % (steps / 5) == 0)
         {
             println!(
-                "[chunk {chunk_id}/7 | step {global_step}] device={:?} lr={cur_lr:.6} lm_loss={last_lm:.4} dec_loss={last_dec:.4} tokens={}",
+                "[chunk {chunk_id}/7 | step {global_step}] device={:?} lr={cur_lr:.6} dec_w={dec_weight:.2} lm_loss={last_lm:.4} dec_loss={last_dec:.4} tokens={}",
                 device, ckpt_state.tokens_seen
             );
         }
@@ -1048,5 +1185,86 @@ mod tests {
         let encoded = serde_json::to_string(&st).unwrap();
         let decoded: ChunkCheckpointState = serde_json::from_str(&encoded).unwrap();
         assert_eq!(st, decoded);
+    }
+
+    #[test]
+    fn test_strict_causality_and_cross_token_mixing() {
+        let device = Device::Cpu;
+        let cfg = MoiraCandleConfig::from_scale("smoke", 1);
+        let varmap = VarMap::new();
+        let vb = VarBuilder::from_varmap(&varmap, DType::F32, &device);
+        let blk = MoiraCtCecBlock::new(&cfg, vb.pp("blk")).unwrap();
+
+        // Sequence of length 5: mutate token 3 -> positions 0..=2 MUST stay bit-identical,
+        // while position 4 MUST change (proving cross-token causal information flow!).
+        let base_data: Vec<f32> = (0..5 * cfg.d_model)
+            .map(|i| ((i % 17) as f32) * 0.05)
+            .collect();
+        let mut mut_future = base_data.clone();
+        for d in 0..cfg.d_model {
+            mut_future[3 * cfg.d_model + d] += 2.5;
+        }
+        let x1 = Tensor::from_vec(base_data, (1, 5, cfg.d_model), &device).unwrap();
+        let x2 = Tensor::from_vec(mut_future, (1, 5, cfg.d_model), &device).unwrap();
+        let y1 = blk.forward(&x1).unwrap().to_vec3::<f32>().unwrap();
+        let y2 = blk.forward(&x2).unwrap().to_vec3::<f32>().unwrap();
+
+        for t in 0..3 {
+            let max_diff: f32 = y1[0][t]
+                .iter()
+                .zip(y2[0][t].iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0, f32::max);
+            assert!(
+                max_diff < 1e-5,
+                "Causal leak! Future token 3 affected past position {t} (diff={max_diff})"
+            );
+        }
+        let future_diff: f32 = y1[0][4]
+            .iter()
+            .zip(y2[0][4].iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
+        assert!(
+            future_diff > 1e-4,
+            "Cross-token mixing missing! Token 3 did not influence position 4 (diff={future_diff})"
+        );
+    }
+
+    #[test]
+    fn test_continuous_sequence_packing_eliminates_padding() {
+        let tok = MoiraBpeTokenizer::byte_only();
+        let docs = vec![
+            ("alpha beta".to_string(), 0),
+            ("gamma delta".to_string(), 1),
+            ("epsilon zeta".to_string(), 2),
+        ];
+        let packed = pack_sequences(&docs, &tok, 12, 256, 3);
+        assert!(packed.len() >= 2, "expected packed windows without padding");
+        // Verify first window packs across document boundary (contains real non-zero tokens after EOS)
+        let non_zero = packed[0].input_ids.iter().filter(|&&id| id != 0).count();
+        assert!(
+            non_zero >= 10,
+            "packed window should be dense with real tokens"
+        );
+    }
+
+    #[test]
+    fn test_chunk_aware_decision_weight_and_hf_index_shared_weights() {
+        assert_eq!(default_dec_weight(1), 0.0);
+        assert_eq!(default_dec_weight(2), 0.0);
+        assert_eq!(default_dec_weight(4), 1.0);
+        assert_eq!(default_dec_weight(7), 0.25);
+
+        let cfg = MoiraCandleConfig::from_scale("smoke", 1);
+        let dir = std::env::temp_dir().join("moira_test_hf_index_shared");
+        write_7x3b_hf_index(&dir, &cfg).unwrap();
+        let raw = std::fs::read_to_string(dir.join("model.safetensors.index.json")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(raw.contains("shared.tok_emb.weight"));
+        assert!(raw.contains("shared.final_norm.weight"));
+        assert!(raw.contains("shared.lm_head.weight"));
+        assert!(raw.contains("shared.decision_head.weight"));
+        assert!(raw.contains("chunks.7.w_res_out.weight"));
     }
 }
