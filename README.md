@@ -484,6 +484,7 @@ python -m pytest research/tests -p no:cacheprovider
 | `docs/guides/7x3b-training-curriculum.md` | Individual role, Mode B training recipe, and dataset mapping for all 7 × 3B chunks |
 | `research/configs/chunks-7x3b.toml` | Machine-readable `7 × 3B → 21B` chunk-to-dataset manifest (Colab Pro L4/A100 presets) |
 | `scripts/setup_colab_pro_moira.sh`, `scripts/run_chunk_colab_pro.sh` | Colab Pro GPU setup, per-chunk runner (`--bcd-sweep`, Drive backup, SHA-256), and 7-shard merger |
+| `scripts/prepare_chunk_data.py`, `notebooks/train_moira_7x3b_colab_pro.ipynb` | Normalized JSONL dataset prep (`--list` / `--demo` / HF streaming) and 1-click Colab Pro notebook |
 | `docs/architecture/moira-lifelong-v1.md` | Baseline lifelong-cognition architecture and milestone contracts |
 | `docs/architecture/moira-v0.md` | Superseded v0 design marker |
 | `docs/guides/kaggle-m0.md` | Cell-by-cell Kaggle workflow and artifact rules |
