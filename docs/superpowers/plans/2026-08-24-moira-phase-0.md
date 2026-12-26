@@ -1,3 +1,5 @@
+> **Historical Note:** This Phase 0 plan documents the archived Python prototype removed during the 100% Pure Rust migration. For the current Rust/Candle stack, see [`README.md`](../../../README.md) and [`HANDOFF.md`](../../../HANDOFF.md).
+
 # MOIRA Phase 0 Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.

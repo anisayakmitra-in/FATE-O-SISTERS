@@ -58,6 +58,7 @@ bash scripts/run_chunk_colab_pro.sh --merge
 
 | Path | Purpose |
 | --- | --- |
+| [`HANDOFF.md`](HANDOFF.md) | 1-page project handoff summary, rules, exact commands, and next steps for any AI/human collaborator |
 | `src/main.rs`, `Cargo.toml` | Unified 100% Rust CLI (`infer`, `generate`, `train`, `plan-21b`, `prepare-data`, `agent-demo`, `colab-agent`, `colab-ctl`, `push-hf`) |
 | `src/ct_cec.rs` | Post-Transformer **Cayley-Tropical Contractive Equilibrium Core (CT-CEC)** + `EffortLevel` (`Low..Max`) |
 | `src/agent_graph.rs`, `src/tool_protocol.rs`, `src/agent_verify.rs` | Standalone DAG task graph, `OpenToolGate` (Guardrail `on`/`off` + single-use SHA-256 permits), and verify-before-commit receipts |
