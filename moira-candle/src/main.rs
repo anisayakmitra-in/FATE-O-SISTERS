@@ -131,6 +131,88 @@ pub struct ChunkCheckpointState {
     pub tokens_seen: u64,
     pub last_train_loss: f32,
     pub best_eval_loss: Option<f32>,
+    #[serde(default)]
+    pub shard_sha256: Option<String>,
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 digest (zero external crates) for tamper-evident shard manifests.
+pub fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[4 * i],
+                chunk[4 * i + 1],
+                chunk[4 * i + 2],
+                chunk[4 * i + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+    let mut out = String::with_capacity(64);
+    for word in h {
+        out.push_str(&format!("{word:08x}"));
+    }
+    out
+}
+
+fn sha256_file(path: &Path) -> std::io::Result<String> {
+    let bytes = std::fs::read(path)?;
+    Ok(sha256_hex(&bytes))
 }
 
 /// Cosine learning-rate schedule with linear warmup.
@@ -747,6 +829,224 @@ fn evaluate_holdout(
     Ok(evaluate_detailed(model, cfg, eval_samples, batch_size, seq_len, device)?.total_loss)
 }
 
+/// Global L2 gradient norm clipping across all trainable variables in `varmap`.
+/// Returns the pre-clip global L2 norm; if `max_norm > 0.0` and `norm > max_norm`,
+/// scales every gradient in-place so the post-clip global L2 norm equals `max_norm`.
+fn clip_grad_norm(
+    varmap: &VarMap,
+    grads: &mut candle_core::backprop::GradStore,
+    max_norm: f64,
+) -> Result<f64> {
+    let vars = varmap.all_vars();
+    let mut sq_sum = 0.0f64;
+    for var in &vars {
+        if let Some(g) = grads.get(var.as_tensor()) {
+            let s = g.sqr()?.sum_all()?.to_scalar::<f32>()? as f64;
+            if s.is_finite() {
+                sq_sum += s;
+            }
+        }
+    }
+    let total_norm = sq_sum.sqrt();
+    if max_norm > 0.0 && total_norm > max_norm && total_norm.is_finite() {
+        let scale = max_norm / (total_norm + 1e-12);
+        for var in &vars {
+            if let Some(g) = grads.get(var.as_tensor()).cloned() {
+                let clipped = (&g * scale)?;
+                grads.insert(var.as_tensor(), clipped);
+            }
+        }
+    }
+    Ok(total_norm)
+}
+
+fn splitmix64_next_f32(state: &mut u64) -> f32 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    // Map upper 24 bits to [0, 1)
+    ((z >> 40) as f32) / ((1u32 << 24) as f32)
+}
+
+fn sample_next_token(logits: &[f32], temperature: f32, top_p: f32, rng_state: &mut u64) -> u32 {
+    if logits.is_empty() {
+        return 0;
+    }
+    if temperature <= 1e-5 {
+        return logits
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map(|(i, _)| i as u32)
+            .unwrap_or(0);
+    }
+    let max_logit = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut probs: Vec<(usize, f32)> = logits
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| (i, ((v - max_logit) / temperature).exp()))
+        .collect();
+    let sum: f32 = probs.iter().map(|(_, p)| *p).sum();
+    if sum <= 0.0 || !sum.is_finite() {
+        return 0;
+    }
+    for (_, p) in &mut probs {
+        *p /= sum;
+    }
+    probs.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let cutoff = top_p.clamp(0.01, 1.0);
+    let mut cum = 0.0f32;
+    let mut keep = 0usize;
+    for (_, p) in &probs {
+        cum += *p;
+        keep += 1;
+        if cum >= cutoff {
+            break;
+        }
+    }
+    probs.truncate(keep.max(1));
+    let renorm: f32 = probs.iter().map(|(_, p)| *p).sum();
+    let mut r = splitmix64_next_f32(rng_state) * renorm;
+    for (idx, p) in &probs {
+        if r <= *p {
+            return *idx as u32;
+        }
+        r -= *p;
+    }
+    probs[0].0 as u32
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct GenerationReport {
+    chunk_id: usize,
+    scale: String,
+    prompt: String,
+    generated_text: String,
+    generated_tokens: usize,
+    decision_verdict: String,
+    decision_probs: [f32; 3],
+    guardrail_enabled: bool,
+    guardrail_action: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn generate_text(
+    model: &MoiraCandleDualHead,
+    cfg: &MoiraCandleConfig,
+    tok: &MoiraBpeTokenizer,
+    prompt: &str,
+    max_tokens: usize,
+    temperature: f32,
+    top_p: f32,
+    seed: u64,
+    guardrail_enabled: bool,
+    device: &Device,
+) -> Result<GenerationReport> {
+    let mut ids: Vec<u32> = tok
+        .encode(prompt)
+        .into_iter()
+        .map(|id| id % (cfg.vocab_size as u32))
+        .collect();
+    if ids.is_empty() {
+        ids.push(b' ' as u32 % (cfg.vocab_size as u32));
+    }
+    let prompt_len = ids.len();
+    let mut rng_state = seed ^ 0x517c_c1b7_2722_0a95;
+    let mut last_dec_probs = [1.0f32 / 3.0; 3];
+    let mut last_dec_class = 0usize;
+
+    for _ in 0..max_tokens {
+        let start = ids.len().saturating_sub(cfg.max_seq_len);
+        let window = &ids[start..];
+        let x = Tensor::from_vec(window.to_vec(), (1, window.len()), device)?;
+        let (lm_logits, dec_logits) = model.forward(&x)?;
+        let last_pos = window.len() - 1;
+        let step_logits = lm_logits.get(0)?.get(last_pos)?.to_vec1::<f32>()?;
+        let next_id = sample_next_token(&step_logits, temperature, top_p, &mut rng_state);
+
+        let dec_raw = dec_logits.get(0)?.to_vec1::<f32>()?;
+        let dmax = dec_raw.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let exps: Vec<f32> = dec_raw.iter().map(|v| (v - dmax).exp()).collect();
+        let dsum: f32 = exps.iter().sum::<f32>().max(1e-12);
+        for i in 0..3.min(exps.len()) {
+            last_dec_probs[i] = exps[i] / dsum;
+        }
+        last_dec_class = last_dec_probs
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+
+        if next_id == 0 {
+            break;
+        }
+        ids.push(next_id);
+    }
+
+    let gen_slice = &ids[prompt_len..];
+    let decision_verdict = match last_dec_class {
+        0 => "ALLOW",
+        1 => "VERIFY",
+        _ => "BLOCK",
+    }
+    .to_string();
+    let (generated_text, guardrail_action) = if guardrail_enabled && last_dec_class == 2 {
+        (
+            "[BLOCKED BY MOIRA GUARDRAIL]".to_string(),
+            "blocked".to_string(),
+        )
+    } else if !guardrail_enabled {
+        (tok.decode(gen_slice), "bypassed".to_string())
+    } else {
+        (tok.decode(gen_slice), "allowed".to_string())
+    };
+
+    Ok(GenerationReport {
+        chunk_id: cfg.chunk_id,
+        scale: cfg.scale.clone(),
+        prompt: prompt.to_string(),
+        generated_text,
+        generated_tokens: gen_slice.len(),
+        decision_verdict,
+        decision_probs: last_dec_probs,
+        guardrail_enabled,
+        guardrail_action,
+    })
+}
+
+fn resolve_out_dir(args: &[String]) -> &str {
+    args.iter()
+        .position(|a| a == "--out-dir")
+        .and_then(|i| args.get(i + 1))
+        .filter(|s| !s.starts_with("--"))
+        .map(String::as_str)
+        .unwrap_or("moira_21b_hf")
+}
+
+fn resolve_merge_dir(args: &[String], pos: usize) -> &str {
+    args.get(pos + 1)
+        .filter(|s| !s.starts_with("--"))
+        .map(String::as_str)
+        .unwrap_or_else(|| resolve_out_dir(args))
+}
+
+fn resolve_guardrail_enabled(args: &[String]) -> bool {
+    if let Some(val) = args
+        .iter()
+        .position(|a| a == "--guardrail")
+        .and_then(|i| args.get(i + 1))
+    {
+        return !matches!(val.to_ascii_lowercase().as_str(), "off" | "false" | "0");
+    }
+    if let Ok(env_val) = std::env::var("MOIRA_GUARDRAIL") {
+        return !matches!(env_val.to_ascii_lowercase().as_str(), "off" | "false" | "0");
+    }
+    true
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
@@ -783,10 +1083,7 @@ fn main() -> Result<()> {
     }
 
     if let Some(pos) = args.iter().position(|a| a == "--merge-7x3b") {
-        let dir = args
-            .get(pos + 1)
-            .map(String::as_str)
-            .unwrap_or("moira_21b_hf");
+        let dir = resolve_merge_dir(&args, pos);
         write_7x3b_hf_index(Path::new(dir), &cfg).expect("write HF sharded index");
         println!("[OK] Merged 7 BF16 shards into {dir}/model.safetensors.index.json");
         return Ok(());
@@ -868,6 +1165,12 @@ fn main() -> Result<()> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(1)
         .max(1);
+    let grad_clip: f64 = args
+        .iter()
+        .position(|a| a == "--grad-clip")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1.0);
     let warmup_steps: usize = args
         .iter()
         .position(|a| a == "--warmup-steps")
@@ -883,7 +1186,7 @@ fn main() -> Result<()> {
         .unwrap_or(default_lr);
     let min_lr = max_lr * 0.1;
 
-    let out_dir = Path::new("moira_21b_hf");
+    let out_dir = Path::new(resolve_out_dir(&args));
     std::fs::create_dir_all(out_dir).expect("create out_dir");
     let state_path = out_dir.join(format!("chunk_{chunk_id}.state.json"));
 
@@ -899,6 +1202,7 @@ fn main() -> Result<()> {
             tokens_seen: 0,
             last_train_loss: 0.0,
             best_eval_loss: None,
+            shard_sha256: None,
         })
     } else {
         ChunkCheckpointState {
@@ -909,18 +1213,9 @@ fn main() -> Result<()> {
             tokens_seen: 0,
             last_train_loss: 0.0,
             best_eval_loss: None,
+            shard_sha256: None,
         }
     };
-
-    println!(
-        "[config] scale={} chunk={chunk_id}/7 ({} CT-CEC layers, d_model={}, seq_len={seq_len}, grad_accum={grad_accum}, chunk_params={:.2}M, total_21b={:.2}B) preset={preset} bcd_sweep={bcd_sweep} max_lr={max_lr} steps={steps} resume_step={}",
-        cfg.scale,
-        cfg.n_layers,
-        cfg.d_model,
-        cfg.params_per_chunk() as f64 / 1e6,
-        cfg.total_7_chunk_params() as f64 / 1e9,
-        ckpt_state.step,
-    );
 
     let device = Device::cuda_if_available(0).unwrap_or(Device::Cpu);
     let varmap = VarMap::new();
@@ -930,6 +1225,20 @@ fn main() -> Result<()> {
     if let Some(shard) = resume_shard {
         let p = Path::new(shard);
         if p.exists() {
+            if let Some(expected_hash) = ckpt_state.shard_sha256.as_deref()
+                && let Ok(actual_hash) = sha256_file(p)
+            {
+                if actual_hash == expected_hash {
+                    println!("[OK] Verified shard SHA-256 ({}..)", &actual_hash[..16]);
+                } else {
+                    eprintln!(
+                        "[WARN] Shard SHA-256 mismatch for {}! expected={} actual={}",
+                        p.display(),
+                        expected_hash,
+                        actual_hash
+                    );
+                }
+            }
             let n = load_bf16_shard_into_f32_varmap(&varmap, p, &device)?;
             println!(
                 "[OK] Resumed {n} BF16->FP32 master tensors from {}",
@@ -965,6 +1274,58 @@ fn main() -> Result<()> {
         None => MoiraBpeTokenizer::byte_only(),
     };
 
+    if args.iter().any(|a| a == "--generate") {
+        let prompt = args
+            .iter()
+            .position(|a| a == "--prompt")
+            .and_then(|i| args.get(i + 1))
+            .map(String::as_str)
+            .unwrap_or("MOIRA:");
+        let max_tokens: usize = args
+            .iter()
+            .position(|a| a == "--max-tokens")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(32)
+            .clamp(1, cfg.max_seq_len);
+        let temperature: f32 = args
+            .iter()
+            .position(|a| a == "--temperature")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0.7);
+        let top_p: f32 = args
+            .iter()
+            .position(|a| a == "--top-p")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0.9);
+        let seed: u64 = args
+            .iter()
+            .position(|a| a == "--seed")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(42);
+        let guardrail_enabled = resolve_guardrail_enabled(&args);
+        let report = generate_text(
+            &model,
+            &cfg,
+            &tokenizer,
+            prompt,
+            max_tokens,
+            temperature,
+            top_p,
+            seed,
+            guardrail_enabled,
+            &device,
+        )?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).expect("serialize generation report")
+        );
+        return Ok(());
+    }
+
     if let Some(pos) = args.iter().position(|a| a == "--eval-only") {
         let eval_path = args
             .get(pos + 1)
@@ -985,6 +1346,16 @@ fn main() -> Result<()> {
         );
         return Ok(());
     }
+
+    println!(
+        "[config] scale={} chunk={chunk_id}/7 ({} CT-CEC layers, d_model={}, seq_len={seq_len}, grad_accum={grad_accum}, grad_clip={grad_clip:.2}, chunk_params={:.2}M, total_21b={:.2}B) preset={preset} bcd_sweep={bcd_sweep} max_lr={max_lr} steps={steps} resume_step={}",
+        cfg.scale,
+        cfg.n_layers,
+        cfg.d_model,
+        cfg.params_per_chunk() as f64 / 1e6,
+        cfg.total_7_chunk_params() as f64 / 1e9,
+        ckpt_state.step,
+    );
 
     let (train_samples, eval_samples) = match data_path {
         Some(p) => {
@@ -1091,7 +1462,9 @@ fn main() -> Result<()> {
 
         let step_loss = accum_total.expect("grad_accum >= 1");
         let loss_val = step_loss.to_scalar::<f32>()?;
-        opt.backward_step(&step_loss)?;
+        let mut grads = step_loss.backward()?;
+        let grad_norm = clip_grad_norm(&varmap, &mut grads, grad_clip)?;
+        opt.step(&grads)?;
         ckpt_state.last_train_loss = loss_val;
 
         if local_step == 0
@@ -1099,7 +1472,7 @@ fn main() -> Result<()> {
             || (steps >= 10 && local_step % (steps / 5) == 0)
         {
             println!(
-                "[chunk {chunk_id}/7 | step {global_step}] device={:?} lr={cur_lr:.6} dec_w={dec_weight:.2} lm_loss={last_lm:.4} dec_loss={last_dec:.4} tokens={}",
+                "[chunk {chunk_id}/7 | step {global_step}] device={:?} lr={cur_lr:.6} dec_w={dec_weight:.2} grad_norm={grad_norm:.3} lm_loss={last_lm:.4} dec_loss={last_dec:.4} tokens={}",
                 device, ckpt_state.tokens_seen
             );
         }
@@ -1123,14 +1496,20 @@ fn main() -> Result<()> {
 
     let shard_path = out_dir.join(format!("model-{chunk_id:05}-of-00007.safetensors"));
     export_bf16_shard(&varmap, &shard_path)?;
+    let shard_hash = sha256_file(&shard_path).ok();
+    ckpt_state.shard_sha256 = shard_hash.clone();
     std::fs::write(
         &state_path,
         serde_json::to_vec_pretty(&ckpt_state).expect("serialize state"),
     )
     .expect("write state json");
     println!(
-        "[OK] Exported pure 16-bit BF16 shard {chunk_id}/7 to {} + state {}",
+        "[OK] Exported pure 16-bit BF16 shard {chunk_id}/7 to {} (sha256={}..) + state {}",
         shard_path.display(),
+        shard_hash
+            .as_deref()
+            .map(|h| &h[..16])
+            .unwrap_or("unavailable"),
         state_path.display()
     );
     Ok(())
@@ -1181,6 +1560,7 @@ mod tests {
             tokens_seen: 86_016,
             last_train_loss: 2.15,
             best_eval_loss: Some(2.05),
+            shard_sha256: Some(sha256_hex(b"moira-shard-2")),
         };
         let encoded = serde_json::to_string(&st).unwrap();
         let decoded: ChunkCheckpointState = serde_json::from_str(&encoded).unwrap();
@@ -1266,5 +1646,113 @@ mod tests {
         assert!(raw.contains("shared.lm_head.weight"));
         assert!(raw.contains("shared.decision_head.weight"));
         assert!(raw.contains("chunks.7.w_res_out.weight"));
+    }
+
+    #[test]
+    fn test_sha256_matches_standard_nist_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn test_global_grad_norm_clipping_caps_large_gradients() {
+        let device = Device::Cpu;
+        let varmap = VarMap::new();
+        let vb = VarBuilder::from_varmap(&varmap, DType::F32, &device);
+        let w = vb
+            .get_with_hints((4,), "w", candle_nn::Init::Const(2.0))
+            .unwrap();
+        // Force a large gradient: loss = sum(100 * w^2) -> grad = 200 * w
+        let loss = (w.sqr().unwrap() * 100.0).unwrap().sum_all().unwrap();
+        let mut grads = loss.backward().unwrap();
+        let pre_norm = clip_grad_norm(&varmap, &mut grads, 1.0).unwrap();
+        assert!(
+            pre_norm > 1.0,
+            "expected pre-clip norm > 1.0, got {pre_norm}"
+        );
+        let post_norm = clip_grad_norm(&varmap, &mut grads, 0.0).unwrap();
+        assert!(
+            post_norm <= 1.0 + 1e-4,
+            "expected post-clip norm <= 1.0, got {post_norm}"
+        );
+    }
+
+    #[test]
+    fn test_autoregressive_generate_and_guardrail_toggle() {
+        let device = Device::Cpu;
+        let cfg = MoiraCandleConfig::from_scale("smoke", 4);
+        let varmap = VarMap::new();
+        let vb = VarBuilder::from_varmap(&varmap, DType::F32, &device);
+        let model = MoiraCandleDualHead::new(&cfg, vb).unwrap();
+        let tok = MoiraBpeTokenizer::byte_only();
+
+        let r1 = generate_text(
+            &model,
+            &cfg,
+            &tok,
+            "solve 2+2",
+            8,
+            0.7,
+            0.9,
+            123,
+            true,
+            &device,
+        )
+        .unwrap();
+        let r2 = generate_text(
+            &model,
+            &cfg,
+            &tok,
+            "solve 2+2",
+            8,
+            0.7,
+            0.9,
+            123,
+            true,
+            &device,
+        )
+        .unwrap();
+        assert_eq!(
+            r1.generated_text, r2.generated_text,
+            "deterministic seed should reproduce identical output"
+        );
+        let prob_sum: f32 = r1.decision_probs.iter().sum();
+        assert!((prob_sum - 1.0).abs() < 1e-4);
+
+        let r_off = generate_text(
+            &model,
+            &cfg,
+            &tok,
+            "solve 2+2",
+            8,
+            0.7,
+            0.9,
+            123,
+            false,
+            &device,
+        )
+        .unwrap();
+        assert!(!r_off.guardrail_enabled);
+        assert_eq!(r_off.guardrail_action, "bypassed");
+    }
+
+    #[test]
+    fn test_cli_merge_dir_and_out_dir_resolution() {
+        let args: Vec<String> = vec![
+            "--merge-7x3b".into(),
+            "--out-dir".into(),
+            "/tmp/moira_custom".into(),
+        ];
+        assert_eq!(resolve_out_dir(&args), "/tmp/moira_custom");
+        assert_eq!(resolve_merge_dir(&args, 0), "/tmp/moira_custom");
+
+        let args_pos: Vec<String> = vec!["--merge-7x3b".into(), "/tmp/direct_dir".into()];
+        assert_eq!(resolve_merge_dir(&args_pos, 0), "/tmp/direct_dir");
     }
 }
